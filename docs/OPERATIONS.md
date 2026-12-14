@@ -1,6 +1,6 @@
 # TapeScale Native operations
 
-This guide covers TapeScale `0.2.0-alpha.11`, an attended alpha for one standalone SAS tape drive. New backups use **TapeScale Native v2** with DAR 2.8.6 as a separate archive codec. Native v1 media remains readable. Bacula is not part of the runtime.
+This guide covers TapeScale `0.2.0-alpha.12`, an attended alpha for one standalone SAS tape drive. New backups use **TapeScale Native v2** with DAR 2.8.6 as a separate archive codec. Native v1 media remains readable. Bacula is not part of the runtime.
 
 Do not make this alpha the only copy of data. Physical qualification is pending.
 
@@ -32,7 +32,7 @@ The TrueNAS Compose supplies:
 | `TAPESCALE_NATIVE_SPOOL_RESERVE_BYTES` | `8589934592` (8 GiB) |
 | `TAPESCALE_NATIVE_SLICE_BYTES` | `17179869184` (16 GiB) |
 
-Use a dedicated, fast, writable POSIX-compatible spool outside the source, restore, and evidence trees. A 1 TiB spool supports the defaults, allowing for filesystem overhead and other use. High-water must fit alongside the reserve and must hold the ready threshold plus one maximum in-progress pack. The normal 64 GiB target keeps startup and refill latency bounded; the independent 384 GiB maximum exists only for one large file or hard-link allocation group. Smaller media generations may impose a lower effective maximum.
+Use a dedicated, fast, writable POSIX-compatible spool outside the source, restore, and evidence trees. A 1 TiB spool supports the defaults, allowing for filesystem overhead and other use. The worker checks capacity before inventory and again before packing. With less than 520 GiB free it reduces the working window, preserving the free-space reserve. At least 4 GiB plus the reserve must be free. The normal 64 GiB target keeps startup and refill latency bounded; the independent 384 GiB maximum exists only for one large file or hard-link allocation group. Smaller media generations may impose a lower effective maximum.
 
 Only packs whose complete tape files closed durably are eligible for disk reclamation. Reclamation is not verification; no recovery point exists until the whole volume and final archive-set seal pass physical readback. A write failure never silently promotes the last diagnostic state.
 
@@ -62,11 +62,11 @@ When the job requests another cartridge, unload the verified member and load the
 
 A terminal backup attempt exposes **Delete job** on its detail page. One confirmation removes it from Backup Center, overview counts, and job-action feeds. Deletion is deliberately non-destructive to retained data: tape and volume records, recovery points, manifests, artifacts, transitions, cartridge protection, and audit events remain intact.
 
-Active jobs cannot be deleted. Cancel the job first and wait for the worker to record a terminal state. Failed or interrupted media can still require reconciliation after its job is removed; cartridge safety state remains visible independently in **Tapes**.
+Use **Release spool space** before deleting a failed job if its retained temporary files are no longer needed. The worker checks each pack against the ledger before removal. Active jobs cannot be deleted. Cancel the job first and wait for the worker to record a terminal state. Failed or interrupted media can still require reconciliation after its job is removed; cartridge safety state remains visible independently in **Tapes**.
 
 ## Recovery and upgrade
 
-The web console can browse retained manifests and evidence but does not yet execute a restore. On a clean host, run `tapescale-recovery capture-native-volume` once per member into one capture directory, then `restore-native-archive` into an existing empty destination. The tool auto-detects Native v1 and v2; v2 recovery requires every ordered pack/volume and the final archive-set seal. See [RECOVERY.md](RECOVERY.md).
+Use **Restore** to recover a complete Native v2 backup or selected paths with the original drive. On a clean host, run `tapescale-recovery capture-native-volume` once per member into one capture directory, then `restore-native-archive` into an existing empty destination. The tool auto-detects Native v1 and v2; v2 recovery requires every ordered pack/volume and the final archive-set seal. See [RECOVERY.md](RECOVERY.md).
 
 Upgrading does not rewrite retained media. Untouched queued v1 operational backups upgrade to v2. The separate G0.2 restore-comparison exercise remains v1; running, terminal, or media-touched v1 work also keeps its format and remains readable through the compatibility path.
 
@@ -76,8 +76,8 @@ Upgrading does not rewrite retained media. Untouched queued v1 operational backu
 - After writing starts, a failed or interrupted member is uncertain until reconciled or verified.
 - Startup prefill occurs before tape motion; later low-water refills occur only at clean filemarks. Partial packs never become recovery points.
 - Unexpected end of media fails closed; normal spanning occurs at planned pack/slice boundaries.
-- Worker/container restart does not resume a partially written member in alpha.11; touched media is quarantined and retry creates a new archive set.
-- No in-console or selected-file restore, encryption, changer automation, incrementals, automatic snapshots, native ZFS send, or append-after-interruption is available.
+- Worker/container restart does not resume a partially written member in alpha.12; touched media is quarantined and retry creates a new archive set.
+- No encryption, changer automation, incrementals, automatic snapshots, native ZFS send, or append-after-interruption is available.
 - ACLs, xattrs, sparse files, hard links, unusual names, all codecs/generations, spanning, refill, interruption, and clean-host recovery remain physically unqualified.
 
 See [NATIVE_FORMAT.md](NATIVE_FORMAT.md), [SECURITY.md](SECURITY.md), and [QUALIFICATION.md](QUALIFICATION.md).

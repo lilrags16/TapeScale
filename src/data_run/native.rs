@@ -26,16 +26,19 @@ use super::*;
 use crate::{
     native_archive::{
         conservative_usable_tape_bytes, directory_regular_file_usage, lto_native_capacity_bytes,
-        open_tape_reader, plan_volumes, read_and_hash_tape_file_with_progress, read_tape_file,
+        open_tape_reader, plan_volumes, read_and_hash_tape_file_with_progress,
         read_tape_file_with_progress, sha256_bytes, write_tape_bytes, write_tape_path,
         DarCompression, DarCreateInvocation, DarTestInvocation, NativeArchiveError, PlannedVolume,
         StagedDarArchive, StagedSlice, NATIVE_FORMAT_NAME,
     },
     native_format::{
-        NativePreparationHeader, NativeSliceDescriptor, NativeVolumeHeader, NativeVolumeIndex,
-        NativeVolumeTrailer, NATIVE_FORMAT_VERSION,
+        NativeSliceDescriptor, NativeVolumeHeader, NativeVolumeIndex, NativeVolumeTrailer,
+        NATIVE_FORMAT_VERSION,
     },
-    native_tape::archive_volume_identity,
+    native_tape::{
+        archive_volume_identity, preparation_identity_cartridge_id, NativeTapeConfig,
+        NativeTapeOutcomeKind,
+    },
     tool_runner::{self, ToolCommand},
 };
 
@@ -880,6 +883,7 @@ pub(super) async fn request_next_write_volume(
     }
     let mut tick = tokio::time::interval(LIVE_SAMPLE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_probe: Option<Instant> = None;
     loop {
         tokio::select! {
             () = cancellation.cancelled() => {
@@ -887,24 +891,36 @@ pub(super) async fn request_next_write_volume(
             }
             _ = tick.tick() => {
                 renew_claim(pool, claim, "while waiting for the next native archive tape").await?;
+                // The worker owns this drive for the entire archive. Its normal
+                // idle discovery loop cannot run during the attended swap.
+                let observations = discover_and_persist(pool, sas_config)
+                    .await
+                    .map_err(|error| ExerciseFailure::interrupted(error.to_string()))?;
+                let observed = matching_observation(
+                    &observations,
+                    &claim.run.expected_path,
+                    &claim.run.expected_stable_id,
+                )
+                .ok_or_else(|| ExerciseFailure::blocked("the selected tape drive was not observed during the media change"))?;
+                if observed.ready != Some(true) || observed.medium_loaded != Some(true)
+                    || observed.in_flight.is_some_and(|count| count != 0)
+                {
+                    last_probe = None;
+                    continue;
+                }
+                if let Some(reason) = observation_blocker(observed, &claim.run) {
+                    return Err(ExerciseFailure::blocked(reason));
+                }
+                if observed.position_lost == Some(true) || observed.at_bot != Some(true) {
+                    last_probe = None;
+                    continue;
+                }
                 if let Some((request, volume)) = store::authorized_data_run_media_request(pool, claim)
                     .await
                     .map_err(|error| ExerciseFailure::interrupted(error.to_string()))?
                 {
                     if request.phase != "backup_write" || request.volume_order != volume_order {
                         return Err(ExerciseFailure::interrupted("the authorized media request changed while the worker was waiting"));
-                    }
-                    let observations = discover_and_persist(pool, sas_config)
-                        .await
-                        .map_err(|error| ExerciseFailure::interrupted(error.to_string()))?;
-                    let observed = matching_observation(
-                        &observations,
-                        &claim.run.expected_path,
-                        &claim.run.expected_stable_id,
-                    )
-                    .ok_or_else(|| ExerciseFailure::blocked("the selected tape drive was not observed after the media change"))?;
-                    if let Some(reason) = observation_blocker(observed, &claim.run) {
-                        return Err(ExerciseFailure::blocked(reason));
                     }
                     verify_native_preparation(
                         pool,
@@ -923,74 +939,88 @@ pub(super) async fn request_next_write_volume(
                     }
                     return Ok(volume);
                 }
+                // Probe on insertion and periodically in case an operator
+                // exchanges two cartridges between successive status samples.
+                if last_probe.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                    probe_loaded_identity(pool, sas_config, config, claim, cancellation).await?;
+                    last_probe = Some(Instant::now());
+                }
             }
         }
     }
 }
 
-pub(super) async fn verify_native_preparation(
+/// Bind the header to the exact post-rewind observation. The store rejects
+/// stale timestamps, so using the current clock here silently loses identity.
+async fn probe_loaded_identity(
     pool: &PgPool,
     sas_config: &SasDiscoveryConfig,
-    _config: &Config,
+    config: &Config,
     claim: &store::ClaimedSingleTapeDataRun,
-    volume: &store::DataRunVolumeRecord,
     cancellation: &CancellationToken,
-) -> Result<(), ExerciseFailure> {
-    execute_sas_motion(
-        sas_config,
-        Path::new(&claim.run.expected_path),
-        SasMotionOperation::Rewind,
-        cancellation,
-    )
-    .await
-    .map_err(|error| {
-        ExerciseFailure::blocked(format!(
-            "could not rewind the selected scratch tape for identity verification: {}",
-            sas_command_error_detail(&error)
-        ))
-    })?;
-    let device = PathBuf::from(&claim.run.expected_path);
-    let expected = volume.cartridge_id;
-    let preparation = tokio::task::spawn_blocking(move || {
-        let mut tape = open_tape_reader(&device)?;
-        let bytes = read_tape_file(&mut tape, NATIVE_METADATA_READ_LIMIT)?;
-        NativePreparationHeader::decode(&bytes)
-            .map_err(|error| NativeArchiveError::Invalid(error.to_string()))
-    })
-    .await
-    .map_err(|error| ExerciseFailure::failed(format!("scratch identity reader failed: {error}")))?
-    .map_err(|error| {
-        ExerciseFailure::blocked(format!(
-            "the loaded scratch tape has no valid TapeScale preparation identity: {error}"
-        ))
-    })?;
-    execute_sas_motion(
-        sas_config,
-        Path::new(&claim.run.expected_path),
-        SasMotionOperation::Rewind,
-        cancellation,
-    )
-    .await
-    .map_err(|error| ExerciseFailure::failed(sas_command_error_detail(&error)))?;
-    if preparation.cartridge_id != expected {
-        return Err(ExerciseFailure::blocked(format!(
-            "wrong tape loaded: the drive contains cartridge {}, but archive volume {} requires {}",
-            preparation.cartridge_id, volume.volume_order, expected
-        )));
+) -> Result<store::LoadedTapeIdentityResolution, ExerciseFailure> {
+    let probe = NativeTapeConfig {
+        enabled: false,
+        mt_program: sas_config.mt_path.clone(),
+        allowed_devices: sas_config.devices.clone(),
+        timeout: config.qualification_timeout,
     }
+    .probe_identity(Path::new(&claim.run.expected_path), cancellation)
+    .await;
+    if cancellation.is_cancelled() {
+        return Err(ExerciseFailure::interrupted(
+            "tape identification was cancelled",
+        ));
+    }
+    let observations = discover_and_persist(pool, sas_config)
+        .await
+        .map_err(|error| ExerciseFailure::interrupted(error.to_string()))?;
+    let observed = matching_observation(
+        &observations,
+        &claim.run.expected_path,
+        &claim.run.expected_stable_id,
+    )
+    .ok_or_else(|| {
+        ExerciseFailure::blocked("the assigned drive disappeared during tape identification")
+    })?;
+    let ready = observation_blocker(observed, &claim.run).is_none()
+        && observed.at_bot == Some(true)
+        && observed.position_lost != Some(true);
     store::record_loaded_tape_identity(
         pool,
         claim.run.drive_id,
         &claim.run.expected_stable_id,
         &claim.run.expected_path,
-        Some(&format!("TS-PREP-V1-{expected}")),
-        true,
-        None,
-        Utc::now(),
+        probe.volume_name.as_deref(),
+        ready && probe.kind == NativeTapeOutcomeKind::Passed && !probe.position_uncertain,
+        probe.evidence["detail"].as_str(),
+        observed.observed_at,
     )
     .await
-    .map_err(|error| ExerciseFailure::interrupted(error.to_string()))?;
-    Ok(())
+    .map_err(|error| ExerciseFailure::interrupted(error.to_string()))
+}
+
+pub(super) async fn verify_native_preparation(
+    pool: &PgPool,
+    sas_config: &SasDiscoveryConfig,
+    config: &Config,
+    claim: &store::ClaimedSingleTapeDataRun,
+    volume: &store::DataRunVolumeRecord,
+    cancellation: &CancellationToken,
+) -> Result<(), ExerciseFailure> {
+    match probe_loaded_identity(pool, sas_config, config, claim, cancellation).await? {
+        store::LoadedTapeIdentityResolution::Known(identity)
+            if identity.cartridge_id == volume.cartridge_id
+                && preparation_identity_cartridge_id(&identity.volume_name)
+                    == Some(volume.cartridge_id) => Ok(()),
+        store::LoadedTapeIdentityResolution::Known(identity) => Err(ExerciseFailure::blocked(format!(
+            "wrong tape loaded: {} does not match the preparation identity for archive volume {} ({})",
+            identity.volume_name, volume.volume_order, volume.expected_cartridge_label
+        ))),
+        _ => Err(ExerciseFailure::blocked(
+            "the loaded scratch tape has no verified TapeScale preparation identity at beginning of tape",
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

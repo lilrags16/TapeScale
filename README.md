@@ -6,7 +6,7 @@
 TapeScale is a safety-first LTO backup control plane for TrueNAS. It manages standalone SAS tape drives, cartridges, bounded rolling file archives, physical verification evidence, recovery metadata, retention, holds, and custody through a graphical console.
 
 > [!IMPORTANT]
-> Version `0.2.0-alpha.11` is an attended evaluation build, not production protection. New backups use **TapeScale Native v2**, a bounded rolling-spool format; existing Native v1 captures remain readable. Multi-tape writing, immediate physical readback, and database-independent full-archive capture/restore are implemented. In-console restore and selected-file recovery are not. Do not make this alpha the only copy of any data.
+> Version `0.2.0-alpha.12` is an attended evaluation build, not production protection. New backups use **TapeScale Native v2**, a bounded rolling-spool format; existing Native v1 captures remain readable. Multi-tape writing, immediate physical readback, and database-independent full-archive capture/restore are implemented. The Restore page can recover all files or selected paths from a verified Native v2 set. Do not make this alpha the only copy of any data.
 
 ## What changed in 0.2
 
@@ -16,7 +16,7 @@ The Native v2 path uses independently finalized packs in a bounded spool window:
 
 1. Inventory and SHA-256 hash the selected immutable snapshot.
 2. Deterministically group manifest entries into independently recoverable DAR packs, keeping hard links together.
-3. Prefill a validated 128 GiB ready-pack reserve (or finish producing a smaller archive) before the first tape motion.
+3. Prefill a validated batch of up to 128 GiB (or finish producing a smaller archive) before the first tape motion.
 4. Stream only complete packs to tape with uncontested sequential spool reads, reclaim each pack after its tape files close durably, and build the next batch only while parked at a clean filemark.
 5. Read the loaded tape's preparation UUID and reject the wrong cartridge.
 6. Write a TapeScale volume header, source manifest, typed pack descriptors, isolated catalogs, payload slices, volume index, and trailer.
@@ -48,10 +48,10 @@ See [TapeScale Native v2 format](docs/NATIVE_FORMAT.md) for the media contract a
 
 Create two datasets before installing the app:
 
-- `/mnt/tapescale-spool`: a fast Generic/POSIX dataset used as the bounded rolling-pack window. The release defaults are 512 GiB high-water, 128 GiB ready, 32 GiB low-water, and 8 GiB reserved free space; the user's 1 TB spool is sufficient for those defaults.
-- `/mnt/tapescale-restores`: an isolated Generic/POSIX dataset reserved for future restore execution. Do not share it over SMB or NFS.
+- `/mnt/tapescale-spool`: a fast Generic/POSIX dataset used as the bounded rolling-pack window. The release defaults are 512 GiB high-water, 128 GiB ready, 32 GiB low-water, and 8 GiB reserved free space; the worker reduces its batch size on smaller filesystems.
+- `/mnt/tapescale-restores`: an isolated Generic/POSIX dataset for captures and recovered files. Do not share it over SMB or NFS.
 
-The spool does not need to match the source size. It must hold the configured high-water window plus reserve and allow the container worker to create, write, and `fsync` files. With the defaults, tape starts or resumes with 128 GiB of validated ready packs unless the producer has already finished a smaller archive. One unusually large file or hard-link allocation group may grow to the separate 384 GiB maximum and must still fit a usable cartridge payload.
+The spool does not need to match the source size. The worker checks space before inventory. With default settings it requires at least 12 GiB free, including an 8 GiB reserve. Larger files need a larger window. With at least 520 GiB free, tape starts or resumes with 128 GiB of validated ready packs unless the producer has already finished a smaller archive. One unusually large file or hard-link allocation group may grow to the separate 384 GiB maximum and must still fit a usable cartridge payload.
 
 In TrueNAS SCALE:
 
@@ -88,14 +88,18 @@ The current backup path protects one existing immutable snapshot with a manually
 3. Review the server-selected drive and the cartridge identity read directly from tape.
 4. Choose the destructive start action. TapeScale repeats eligibility, reservation, lease, source, identity, hold, and overwrite checks under lock and at the physical boundary.
 5. Follow the run page through inventory, packing, validation, each tape write, and immediate readback.
-6. When requested, unload the completed volume and load the next named prepared cartridge. TapeScale verifies its preparation UUID before accepting or writing it.
+6. After the worker unloads the verified volume, insert the next prepared cartridge and confirm it on the run page. TapeScale verifies its preparation UUID before accepting or writing it.
 7. After every volume passes, browse the retained source manifest and inspect the recorded volume and evidence set.
 
 Automatic compression selects fast Zstandard. Compression occurs while building each disk pack, not while feeding that pack to tape. Packs contain fixed-size DAR slices and are assigned whole to volumes; an archive can span as many eligible prepared cartridges as its plan requires without staging the complete set.
 
-Cancellation before physical writing leaves the selected tape unchanged. Once a media write starts, cancellation is cooperative and cannot stop kernel tape I/O instantaneously. An interrupted or failed write leaves that cartridge uncertain and no recovery point is created from it. Alpha.11 does not resume a partially written member; retry creates and restages a new archive set.
+Cancellation before physical writing leaves the selected tape unchanged. Once a media write starts, cancellation is cooperative and cannot stop kernel tape I/O instantaneously. An interrupted or failed write leaves that cartridge uncertain and no recovery point is created from it. Alpha.12 does not resume a partially written member; retry creates and restages a new archive set.
 
 Terminal jobs can be removed from **Backup Center** with **Delete job**. This is a history-management action: it does not erase tape data, delete recovery points, release protected cartridges, remove manifests, or mutate append-only audit evidence. Active work must be cancelled and reach a terminal state before deletion becomes available.
+
+Use **Choose newer snapshot** when a saved snapshot has expired. Review the proposed timestamp and folder before saving. Keep the snapshot available through readback.
+
+On a failed write, **Release spool space** queues removal of that run’s recorded temporary packs. Check whether you need them for investigation first. This action keeps tapes, backup evidence and job history intact.
 
 ## Understanding progress
 
@@ -123,7 +127,7 @@ Do not run preparation on any older cartridge whose contents must be recovered. 
 
 ## Alpha limitations
 
-- In-console restore and selected-file extraction are not yet connected to the product worker.
+- Web restore needs a verified, retained Native v2 full backup, its original drive and room for the entire capture plus the selected output on the restore dataset. See [Restore files](docs/RECOVERY.md#restore-files-in-the-console).
 - Clean-host recovery is an attended CLI workflow: capture every ordered tape with `tapescale-recovery capture-native-volume`, then run `restore-native-archive` into an empty isolated destination. It is not yet physically qualified across the supported hardware matrix.
 - Immediate readback proves that the exact bytes written to each volume can be read and authenticated; it does not prove that a restored filesystem matches the source.
 - Only attended, manually started Full file archives on a standalone drive are operational.

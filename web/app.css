@@ -3236,6 +3236,110 @@ svg {
   width: min(900px, calc(100vw - 30px));
 }
 
+.snapshot-shortcut {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--teal-soft);
+  color: var(--teal-strong);
+}
+
+.snapshot-shortcut > div {
+  display: grid;
+  flex: 1 1 220px;
+  gap: 3px;
+  font-size: 13px;
+}
+
+.snapshot-shortcut code,
+.native-restore code,
+.native-restore-paths code {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font: 12px/1.45 var(--font-mono);
+}
+
+.native-restore-history:empty {
+  display: none;
+}
+
+.native-restore {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-soft);
+  overflow-wrap: anywhere;
+}
+
+.native-restore header,
+.native-restore footer,
+.native-restore-tapes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.native-restore p,
+.native-restore small {
+  margin: 0;
+  color: var(--ink-soft);
+}
+
+.native-restore-paths {
+  margin: 6px 0;
+  max-height: 13rem;
+  overflow: auto;
+  padding: 0;
+  list-style: none;
+}
+
+.native-restore-tapes {
+  justify-content: flex-start;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.native-restore-tapes li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  color: var(--ink-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface-strong);
+}
+
+.native-restore-tapes .done {
+  color: var(--teal-strong);
+  background: var(--teal-soft);
+}
+
+.native-restore-tapes .current {
+  color: var(--surface);
+  background: var(--teal-strong);
+}
+
+.native-restore-destination {
+  display: grid;
+  gap: 4px;
+}
+
+.native-restore-history summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .source-browser-input {
   display: flex;
   gap: 8px;

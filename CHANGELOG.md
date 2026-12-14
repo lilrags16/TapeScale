@@ -2,6 +2,19 @@
 
 All notable TapeScale releases are documented here. TapeScale uses Semantic Versioning prerelease identifiers; alpha releases are not production-qualified.
 
+## [0.2.0-alpha.12] - 2026-12-14
+
+### Backup and recovery reliability
+
+- Check drive density and spool capacity before inventory. Reduce batch size on smaller disks, support the original alpha.10 Compose settings and show the actual batch target.
+- Refresh cartridge identity during tape changes. Close each handoff when its volume passes readback so a third or later tape can be requested.
+- Wait for outstanding tape I/O on cancellation and lease errors. Require successful filemark close before releasing a written pack.
+- Add **Release spool space** for retained temporary packs after a failed write. Job deletion remains separate.
+- Suggest visible timestamped snapshots, preserve the selected subfolder and require fresh preparation evidence after a failed write.
+- Add full and selected restores from verified Native v2 backups using the original drive. Read every tape, extract into a private directory and compare the restored selection with the source manifest.
+
+Physical hardware qualification remains open.
+
 ## [0.2.0-alpha.11] - 2026-11-20
 
 ### Physical media capacity and deterministic spool batches

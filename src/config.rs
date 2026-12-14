@@ -140,6 +140,23 @@ impl Config {
             DEFAULT_NATIVE_SPOOL_READY_BYTES,
         )?;
         let native_slice_bytes = parse("TAPESCALE_NATIVE_SLICE_BYTES", DEFAULT_NATIVE_SLICE_BYTES)?;
+        // TrueNAS stores the pasted YAML independently of the image. Recognize
+        // only the exact old template, never silently rewrite custom tuning.
+        let (
+            native_pack_target_bytes,
+            native_spool_high_water_bytes,
+            native_spool_low_water_bytes,
+            native_slice_bytes,
+        ) = normalize_legacy_spool(
+            (
+                native_pack_target_bytes,
+                native_spool_high_water_bytes,
+                native_spool_low_water_bytes,
+                native_slice_bytes,
+            ),
+            env::var_os("TAPESCALE_NATIVE_SPOOL_READY_BYTES").is_none()
+                && env::var_os("TAPESCALE_NATIVE_PACK_MAXIMUM_BYTES").is_none(),
+        );
         let native_compression_threads = parse("TAPESCALE_NATIVE_COMPRESSION_THREADS", 4_u16)?;
 
         anyhow::ensure!(
@@ -328,6 +345,37 @@ fn database_url() -> Result<Option<String>> {
         .map_err(|()| anyhow::anyhow!("invalid database password"))?;
     url.set_path(&name);
     Ok(Some(url.into()))
+}
+
+fn normalize_legacy_spool(
+    values: (u64, u64, u64, u64),
+    implicit_limits: bool,
+) -> (u64, u64, u64, u64) {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if implicit_limits && values == (256 * GIB, 768 * GIB, 256 * GIB, 64 * GIB) {
+        tracing::warn!("using current spool defaults for the saved alpha.10 TrueNAS template");
+        (
+            DEFAULT_NATIVE_PACK_TARGET_BYTES,
+            DEFAULT_NATIVE_SPOOL_HIGH_WATER_BYTES,
+            DEFAULT_NATIVE_SPOOL_LOW_WATER_BYTES,
+            DEFAULT_NATIVE_SLICE_BYTES,
+        )
+    } else {
+        values
+    }
+}
+
+#[test]
+fn only_the_saved_alpha10_template_gets_current_defaults() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let prior = (256 * GIB, 768 * GIB, 256 * GIB, 64 * GIB);
+    assert_eq!(
+        normalize_legacy_spool(prior, true),
+        (64 * GIB, 512 * GIB, 32 * GIB, 16 * GIB)
+    );
+    assert_eq!(normalize_legacy_spool(prior, false), prior);
+    let custom = (256 * GIB, 768 * GIB, 32 * GIB, 64 * GIB);
+    assert_eq!(normalize_legacy_spool(custom, true), custom);
 }
 
 fn value(key: &str, default: &str) -> String {

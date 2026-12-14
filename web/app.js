@@ -21,7 +21,8 @@
     qualificationRuns: "/qualification/runs",
     recoveryProfiles: "/recovery-exercises/profiles",
     recoveryExercises: "/recovery-exercises",
-    restoreRehearsals: "/restore-rehearsals"
+    restoreRehearsals: "/restore-rehearsals",
+    nativeRestores: "/native-restores"
   };
   const routes = new Set(["overview", "recovery-lab", "jobs", "restore", "movements", "tapes", "drives", "verification", "settings"]);
   const RECOVERY_PHASES = [
@@ -95,6 +96,7 @@
       recoveryExerciseDetails: {},
       recoveryPointDetails: {},
       restoreRehearsals: [],
+      nativeRestores: [],
       restoreRehearsalDetails: {},
       restoreMediaReadiness: {}
     },
@@ -103,6 +105,7 @@
     qualificationPollTimer: null,
     recoveryExercisePollTimer: null,
     restoreRehearsalPollTimer: null,
+    nativeRestorePollTimer: null,
     restoreMediaModalToken: 0,
     backupRunPollTimer: null,
     backupReadinessModalToken: 0,
@@ -259,6 +262,10 @@
       const exercises = list(payload, "exercises");
       return exercises.length ? exercises : list(payload, "runs");
     }
+    if (key === "nativeRestores") {
+      if (!Array.isArray(payload?.restores)) throw new Error("The restore list could not be read.");
+      return payload.restores;
+    }
     if (key === "restoreRehearsals") {
       const rehearsals = list(payload, "rehearsals");
       return rehearsals.length ? rehearsals : list(payload, "runs");
@@ -354,6 +361,7 @@
     scheduleQualificationPoll();
     scheduleRecoveryExercisePoll();
     scheduleRestoreRehearsalPoll();
+    scheduleNativeRestorePoll();
     scheduleBackupRunPoll();
   }
 
@@ -361,7 +369,7 @@
     const groups = {
       overview: ["overview", "backupProfiles", "backupRuns", "media", "drives", "recoveryPoints", "recoveryExercises"],
       jobs: ["backupProfiles", "backupRuns", "media", "drives", "recoveryPoints"],
-      restore: ["recoveryPoints", "restoreRehearsals", "media", "drives"],
+      restore: ["recoveryPoints", "restoreRehearsals", "nativeRestores", "media", "drives"],
       movements: ["movements", "media", "locations"],
       tapes: ["media", "mediaPools", "locations", "verification", "recoveryPoints", "drives"],
       drives: ["drives", "qualification", "qualificationRuns"],
@@ -401,6 +409,7 @@
     scheduleQualificationPoll();
     scheduleRecoveryExercisePoll();
     scheduleRestoreRehearsalPoll();
+    scheduleNativeRestorePoll();
     scheduleBackupRunPoll();
   }
 
@@ -1284,7 +1293,8 @@
     const tapeReadRate = pick(liveIo, "tape_read_bytes_per_second");
     const spoolBytesValue = pick(liveIo, "spool_bytes");
     const spoolCapacityValue = pick(liveIo, "spool_capacity_bytes");
-    const spoolTargetValue = pick(liveIo, "spool_high_water_bytes", "spool_target_bytes");
+    const batchTarget = Number(pick(liveIo, "spool_target_bytes")) > 0 && Number(pick(liveIo, "spool_high_water_bytes")) > 0;
+    const spoolTargetValue = pick(liveIo, "spool_target_bytes", "spool_high_water_bytes");
     const spoolLowWaterValue = pick(liveIo, "spool_low_water_bytes");
     const spoolReclaimedValue = pick(liveIo, "spool_reclaimed_bytes");
     const spoolPackCountValue = pick(liveIo, "spool_pack_count");
@@ -1293,7 +1303,7 @@
     const spoolFillRate = pick(liveIo, "spool_fill_bytes_per_second");
     const spoolDrainRate = pick(liveIo, "spool_drain_bytes_per_second");
     const spoolBytes = spoolBytesValue === null ? Number.NaN : Number(spoolBytesValue);
-    const spoolCapacity = spoolCapacityValue === null ? Number.NaN : Number(spoolCapacityValue);
+    const spoolCapacity = batchTarget ? Number(pick(liveIo, "spool_high_water_bytes")) : spoolCapacityValue === null ? Number.NaN : Number(spoolCapacityValue);
     const spoolTarget = spoolTargetValue === null ? Number.NaN : Number(spoolTargetValue);
     const spoolLowWater = spoolLowWaterValue === null ? Number.NaN : Number(spoolLowWaterValue);
     const spoolReclaimed = spoolReclaimedValue === null ? Number.NaN : Number(spoolReclaimedValue);
@@ -1318,7 +1328,7 @@
         ? rate(spoolFillRate, true)
         : spoolFillRate != null || spoolDrainRate != null ? "0 B/s" : "Measuring…";
     const spoolCards = spoolMeasured
-      ? '<div class="backup-spool-occupancy"><span>Rolling spool</span><strong>' + esc(spoolAmount) + '</strong><small>' + (Number.isFinite(occupancy) ? esc(occupancy.toFixed(1) + (targetReported ? "% of high-water mark" : "% of reported spool capacity (legacy sample)")) : targetReported ? "Configured high-water mark" : "Reported spool capacity") + (Number.isFinite(spoolLowWater) && spoolLowWater >= 0 ? " · refill at/below " + esc(bytes(spoolLowWater)) : "") + esc(spoolLimit) + (Number.isFinite(spoolFiles) && spoolFiles >= 0 ? " · " + esc(Math.trunc(spoolFiles).toLocaleString()) + spoolCountLabel : "") + (Number.isFinite(spoolReclaimed) && spoolReclaimed > 0 ? " · " + esc(bytes(spoolReclaimed)) + " reclaimed" : "") + '</small></div><div><span>' + esc(spoolDirection) + '</span><strong>' + esc(spoolRate) + '</strong><small>Measured from this backup\'s bounded spool window</small></div>'
+      ? '<div class="backup-spool-occupancy"><span>Rolling spool</span><strong>' + esc(spoolAmount) + '</strong><small>' + (Number.isFinite(occupancy) ? esc(occupancy.toFixed(1) + (batchTarget ? "% of batch target" : targetReported ? "% of high-water mark" : "% of reported spool capacity (legacy sample)")) : targetReported ? "Configured high-water mark" : "Reported spool capacity") + (Number.isFinite(spoolLowWater) && spoolLowWater >= 0 ? " · refill at/below " + esc(bytes(spoolLowWater)) : "") + esc(spoolLimit) + (Number.isFinite(spoolFiles) && spoolFiles >= 0 ? " · " + esc(Math.trunc(spoolFiles).toLocaleString()) + spoolCountLabel : "") + (Number.isFinite(spoolReclaimed) && spoolReclaimed > 0 ? " · " + esc(bytes(spoolReclaimed)) + " reclaimed" : "") + '</small></div><div><span>' + esc(spoolDirection) + '</span><strong>' + esc(spoolRate) + '</strong><small>Measured from this backup\'s bounded spool window</small></div>'
       : "";
     const idleMillisecondsValue = pick(liveIo, "progress_idle_ms");
     const timeoutMillisecondsValue = pick(liveIo, "no_progress_timeout_ms");
@@ -1654,8 +1664,10 @@
     if (runState === "writing" && !direct) {
       const spoolSource = progress.sampleFresh ? liveIo : progress.sample;
       const spoolBytes = number(spoolSource, "spool_bytes");
-      const spoolCapacity = number(spoolSource, "spool_capacity_bytes");
-      const spoolTarget = number(spoolSource, "spool_high_water_bytes") ?? number(spoolSource, "spool_target_bytes");
+      const highWater = number(spoolSource, "spool_high_water_bytes");
+      const batchTarget = highWater > 0 && number(spoolSource, "spool_target_bytes") > 0;
+      const spoolCapacity = batchTarget ? highWater : number(spoolSource, "spool_capacity_bytes");
+      const spoolTarget = number(spoolSource, "spool_target_bytes") ?? highWater;
       const spoolLowWater = number(spoolSource, "spool_low_water_bytes");
       const spoolReclaimed = number(spoolSource, "spool_reclaimed_bytes");
       const targetReported = spoolTarget !== null && spoolTarget > 0;
@@ -1665,7 +1677,7 @@
         const lowDetail = spoolLowWater !== null ? " · refill at/below " + bytes(spoolLowWater) : "";
         const reclaimedDetail = spoolReclaimed !== null && spoolReclaimed > 0 ? " · " + bytes(spoolReclaimed) + " reclaimed" : "";
         const limitDetail = targetReported && spoolCapacity > 0 ? " · hard limit " + bytes(spoolCapacity) : "";
-        metrics.push({ label: "Rolling spool", value: spoolBytes === null ? "Measuring…" : bytes(spoolBytes) + (denominator > 0 ? " / " + bytes(denominator) : ""), detail: occupancy === null ? targetReported ? "Configured high-water mark" : "Reported spool capacity" : backupPercentLabel(occupancy) + (targetReported ? " of high-water mark" : " of reported spool capacity (legacy sample)") + lowDetail + reclaimedDetail + limitDetail });
+        metrics.push({ label: "Rolling spool", value: spoolBytes === null ? "Measuring…" : bytes(spoolBytes) + (denominator > 0 ? " / " + bytes(denominator) : ""), detail: occupancy === null ? targetReported ? "Configured high-water mark" : "Reported spool capacity" : backupPercentLabel(occupancy) + (batchTarget ? " of batch target" : targetReported ? " of high-water mark" : " of reported spool capacity (legacy sample)") + lowDetail + reclaimedDetail + limitDetail });
       }
     }
 
@@ -1925,7 +1937,7 @@
     const primary = item.kind === "waiting" ? "Continue backup" : item.kind === "active" ? "View live progress" : "Review attempt";
     let actions = '<a class="button button-small' + (item.kind === "failed" ? "" : " button-primary") + '" href="#jobs/' + esc(id) + '">' + esc(primary) + "</a>";
     if (item.kind === "failed" && repeatAllowed) actions += '<button class="button button-small button-primary" type="button" data-action="start-backup" data-profile-id="' + esc(profileId) + '">' + (backupUsesLegacyWholeArchive(run) ? "Retry with Native v2" : prewriteTerminal ? "Restart backup" : "Retry same snapshot") + "</button>";
-    if (item.kind === "failed") actions += '<button class="button button-small button-quiet" type="button" data-action="create-backup-profile">Choose newer snapshot</button>';
+    if (item.kind === "failed") actions += '<button class="button button-small button-quiet" type="button" data-action="create-backup-profile" data-profile-id="' + esc(profileId) + '">Choose newer snapshot</button>';
     const activityAt = item.kind === "failed" ? pick(run, "finished_at", "started_at", "created_at") : pick(run, "started_at", "created_at", "finished_at");
     return '<article class="backup-work-card ' + esc(item.kind) + '"><header><span>' + status(backupRunStateLabel(run)) + '</span><time>' + esc(date(activityAt)) + '</time></header><h3>' + esc(item.title) + '</h3><code>' + esc(source) + '</code><p>' + esc(item.detail) + '</p><div class="backup-work-facts"><span><small>' + (prewriteTerminal ? "Selected tape" : "Tape") + '</small><strong>' + esc(prewriteTerminal ? backupCurrentTapeLabel(run) + " · untouched" : backupTapeSummary(run)) + '</strong></span><span><small>Progress</small><strong>' + esc(progress || backupRunStateLabel(run)) + '</strong></span></div><footer>' + actions + "</footer></article>";
   }
@@ -1980,7 +1992,7 @@
         ? '<button class="button button-small button-primary" type="button" data-action="select-backup-run" data-id="' + esc(recordId(active)) + '">' + (backupWaitingForOperator(active) ? "Continue backup" : "View progress") + '</button>'
         : '<button class="button button-small button-primary" type="button" data-action="start-backup" data-profile-id="' + esc(id) + '"' + (pick(profile, "enabled") === false || !compressionSupported || !deliverySupported ? ' disabled title="Choose a new snapshot with supported compression and delivery settings."' : "") + '>' + (latest ? "Back up same snapshot" : "Start backup") + '</button>';
       const compatibility = compressionSupported && deliverySupported ? "" : '<small class="backup-profile-warning">This saved selection uses an unsupported legacy setting. Choose a new snapshot before starting it.</small>';
-      return '<article class="backup-profile-card"><div class="backup-profile-mark" aria-hidden="true">◆</div><div class="backup-profile-copy"><span><strong>' + esc(backupProfileName(profile)) + '</strong>' + status(human(pick(profile, "enabled") === false ? "disabled" : !compressionSupported || !deliverySupported ? "needs new selection" : scheduled ? "scheduled exact snapshot" : "manual only")) + '</span><code>' + esc(source) + '</code><small>Exact read-only snapshot · saved ' + esc(date(pick(profile, "created_at"))) + '</small><small>' + (scheduled ? "Schedule repeats this exact snapshot; it does not select newer data" : "Manual start only") + '</small><small>Keep verified backup ' + retention + " days · " + esc(pool) + '</small><small>' + esc(archivePolicy) + '</small>' + compatibility + '</div><div class="backup-profile-actions"><span>' + (latest ? esc(backupRunStateLabel(latest)) + " · " + esc(date(pick(latest, "finished_at", "created_at", "started_at"))) : "Not backed up yet") + '</span><div class="backup-profile-action-row">' + action + '<button class="button button-small button-quiet" type="button" data-action="create-backup-profile">Choose newer snapshot</button></div></div></article>';
+      return '<article class="backup-profile-card"><div class="backup-profile-mark" aria-hidden="true">◆</div><div class="backup-profile-copy"><span><strong>' + esc(backupProfileName(profile)) + '</strong>' + status(human(pick(profile, "enabled") === false ? "disabled" : !compressionSupported || !deliverySupported ? "needs new selection" : scheduled ? "scheduled exact snapshot" : "manual only")) + '</span><code>' + esc(source) + '</code><small>Exact read-only snapshot · saved ' + esc(date(pick(profile, "created_at"))) + '</small><small>' + (scheduled ? "Schedule repeats this exact snapshot; it does not select newer data" : "Manual start only") + '</small><small>Keep verified backup ' + retention + " days · " + esc(pool) + '</small><small>' + esc(archivePolicy) + '</small>' + compatibility + '</div><div class="backup-profile-actions"><span>' + (latest ? esc(backupRunStateLabel(latest)) + " · " + esc(date(pick(latest, "finished_at", "created_at", "started_at"))) : "Not backed up yet") + '</span><div class="backup-profile-action-row">' + action + '<button class="button button-small button-quiet" type="button" data-action="create-backup-profile" data-profile-id="' + esc(id) + '">Choose newer snapshot</button></div></div></article>';
     }).join("");
     return '<section class="panel backup-profiles"><div class="panel-head"><div><h2>Saved snapshot selections</h2><p>Each item points to one exact existing snapshot. It does not follow newer data automatically.</p></div><button class="button button-small" type="button" data-action="create-backup-profile">New backup</button></div><div class="backup-profile-list">' + (cards || '<div class="media-inline-empty">No snapshot has been selected yet. Choose a named ZFS snapshot folder to begin.</div>') + "</div></section>";
   }
@@ -2105,6 +2117,7 @@
         : "Cleanup did not prove the drive ready at beginning of tape; wait for physical motion to stop and reconcile the drive before reuse.";
       return "The physical tape reached end of media before the archive volume could be sealed. Completed packs were written, but this attempt is not a valid recovery point. " + cleanupFact + " Prepare the tape again so its physical LTO generation is detected, then restart with multi-tape continuation.";
     }
+    if (/^Spool has |^loaded tape density is |^the loaded tape did not report/i.test(raw)) return raw;
     if (/complete (?:archive )?staging.*(?:needs?|requires?).*bytes|whole[- ]archive.*stag(?:e|ing).*(?:capacity|available|reserve)|staging needs approximately.*bytes.*available/i.test(raw)) {
       return "This legacy attempt required the complete archive to fit on the staging disk before tape motion, but the disk did not have enough usable space. The tape was not changed. Retry with Native v2, which uses a bounded rolling buffer instead of staging the whole backup.";
     }
@@ -2167,9 +2180,20 @@
       ? '<div class="notice info backup-run-notice"><span class="notice-icon" aria-hidden="true">↻</span><div class="notice-copy"><strong>This is a retained Native v1 attempt</strong><span>Its whole-archive staging rule remains visible as historical evidence. A new retry uses Native v2 bounded rolling packs and does not require the entire backup to fit on the staging disk.</span></div></div>'
       : "";
     const repeat = terminal && repeatAllowed ? '<button class="button button-primary button-small" type="button" data-action="start-backup" data-profile-id="' + esc(profileId) + '">' + (successful ? "Back up same snapshot" : legacyWholeArchive ? "Retry with Native v2" : prewriteTerminal ? "Restart backup" : "Retry same snapshot") + "</button>" : "";
-    const newer = terminal ? '<button class="button button-small" type="button" data-action="create-backup-profile">Choose newer snapshot</button>' : "";
+    const newer = terminal ? '<button class="button button-small" type="button" data-action="create-backup-profile" data-profile-id="' + esc(profileId) + '">Choose newer snapshot</button>' : "";
     const remove = canDelete ? '<button class="button button-danger button-small" type="button" data-action="delete-backup-run" data-id="' + esc(id) + '">Delete job</button>' : "";
-    const actions = cancel || repeat || newer || remove ? '<div class="backup-run-actions">' + cancel + repeat + newer + remove + "</div>" : "";
+    const release = state.data.backupRunDetails[id]?.spool_release;
+    let spoolAction = "";
+    if (terminal && !successful && release) {
+      if (release.state === "queued") spoolAction = '<span role="status">Waiting for worker to release spool space…</span>';
+      else if (release.state === "released") spoolAction = '<span role="status">Temporary packs released</span>';
+      else if (["retained", "blocked"].includes(release.state)) {
+        const amount = release.staged_bytes > 0 ? " · " + bytes(release.staged_bytes) + " recorded" : "";
+        spoolAction = '<button class="button button-small" type="button" data-action="release-spool" data-id="' + esc(id) + '">Release spool space' + esc(amount) + '</button>';
+        if (release.state === "blocked") spoolAction += '<span class="notice danger">' + esc(release.detail) + '</span>';
+      }
+    }
+    const actions = cancel || repeat || newer || remove || spoolAction ? '<div class="backup-run-actions">' + cancel + repeat + newer + spoolAction + remove + "</div>" : "";
     const timing = startedAt ? "Started " + date(startedAt) : "Requested " + date(requestedAt);
     return '<article class="panel backup-run-detail"><header class="job-header backup-job-header"><div><div class="job-kicker"><span class="backup-kind-badge">Full backup</span><span class="backup-kind-badge secondary">' + esc(backupCompressionLabel(run)) + '</span><span class="backup-kind-badge secondary">' + esc(backupDataDeliveryLabel(run)) + '</span>' + status(backupRunStateLabel(run)) + '</div><h1>' + esc(backupRunProfileName(run)) + '</h1><p>' + esc(timing) + '</p></div><div class="job-summary"><div><span>Source snapshot</span><strong>' + esc(label(pick(run, "source_subpath", "source_path", "logical_root") || pick(backupProfileForRun(run), "source_subpath", "source_path", "logical_root"))) + '</strong></div><div><span>' + (prewriteTerminal ? "Selected tape" : "Archive tapes") + '</span>' + assignment + '</div><div><span>Media policy</span><strong>' + esc(backupSpanningEnabled(run) ? "Span as needed" : "Single tape") + '</strong></div><div><span>Verification</span><strong>' + esc(backupReadbackSummary(run)) + '</strong></div></div></header><div class="panel-body backup-primary-body">' + detailFailure + notice + legacyUpgrade + renderBackupCurrentOperation(run) + actions + "</div>" + renderBackupPhaseTrack(run) + '<div class="panel-body backup-secondary-body">' + outcome + technical + "</div></article>";
   }
@@ -3030,7 +3054,7 @@
     const partial = truncated
       ? '<p class="recovery-selection-partial"><span aria-hidden="true">!</span> Selecting a folder includes all descendants, including entries not shown in this partial directory view.</p>'
       : "";
-    return '<aside class="recovery-selection-tray" aria-label="Restore selection"><div class="recovery-selection-summary" aria-live="polite"><span>Restore selection</span><strong>' + esc(paths.length) + " path" + (paths.length === 1 ? "" : "s") + ' selected</strong><small>' + (capabilities.recursiveDirectories ? "Folders include everything beneath them." : "Use only the selectable paths offered by the server.") + " Maximum " + esc(capabilities.maximumPaths) + ".</small></div>" + pathList + partial + '<div class="recovery-selection-actions"><button class="button button-quiet button-small" type="button" data-action="clear-recovery-restore-selection" data-id="' + esc(pointId) + '"' + (paths.length ? "" : " disabled") + '>Clear</button><button class="button button-primary button-small" type="button" data-action="plan-selected-restore" data-id="' + esc(pointId) + '"' + (paths.length ? "" : " disabled") + ">Plan selected restore</button></div></aside>";
+    return '<aside class="recovery-selection-tray" aria-label="Restore selection"><div class="recovery-selection-summary" aria-live="polite"><span>Restore selection</span><strong>' + esc(paths.length) + " path" + (paths.length === 1 ? "" : "s") + ' selected</strong><small>' + (capabilities.recursiveDirectories ? "Folders include everything beneath them." : "Use only the selectable paths offered by the server.") + " Maximum " + esc(capabilities.maximumPaths) + ".</small></div>" + pathList + partial + '<div class="recovery-selection-actions"><button class="button button-quiet button-small" type="button" data-action="clear-recovery-restore-selection" data-id="' + esc(pointId) + '"' + (paths.length ? "" : " disabled") + '>Clear</button><button class="button button-primary button-small" type="button" data-action="plan-selected-restore" data-id="' + esc(pointId) + '"' + (paths.length ? "" : " disabled") + ">Review selected restore</button></div></aside>";
   }
 
   function recoveryFileBreadcrumbs(pointId, path) {
@@ -3165,7 +3189,7 @@
       ? '<div class="notice warning source-browser-partial"><span class="notice-icon" aria-hidden="true">!</span><div class="notice-copy"><strong>Showing the first ' + esc(entryLimit) + ' retained entries in this folder</strong><span>Only this directory view is bounded. The retained manifest and tape archive are complete, and the backup itself was not limited to these rows. A selected folder still includes descendants that are not displayed here.</span></div></div>'
       : "";
     const boundary = capabilities.supported
-      ? '<div class="notice info recovery-files-boundary"><span class="notice-icon" aria-hidden="true">✓</span><div class="notice-copy"><strong>Choose files and folders to restore</strong><span>Selections use exact retained manifest paths. Folders include every descendant, and selecting a parent replaces any separately selected children. Nothing reads tape until a server-issued plan is explicitly started.</span></div></div>'
+      ? '<div class="notice info recovery-files-boundary"><span class="notice-icon" aria-hidden="true">✓</span><div class="notice-copy"><strong>Choose files and folders to restore</strong><span>Selections use exact retained manifest paths. Folders include every descendant, and selecting a parent replaces any separately selected children. Review the selection before starting a restore.</span></div></div>'
       : '<div class="notice info recovery-files-boundary"><span class="notice-icon" aria-hidden="true">i</span><div class="notice-copy"><strong>Browse retained recovery inventory</strong><span>This recovery point does not advertise path-selective restore. You can still inspect its manifest here and plan a complete-point restore from the dossier header.</span></div></div>';
     return '<section class="vault-dossier-section recovery-file-browser-shell" data-recovery-files="' + esc(pointId) + '"><div class="vault-section-head"><div><h3>Files & directories</h3><p>Catalog view from the content-addressed manifest.</p></div><button class="icon-button" type="button" data-action="close-recovery-files" data-id="' + esc(pointId) + '" aria-label="Close retained contents browser">&times;</button></div>' + boundary + partialWarning + '<div class="backup-source-browser retained-browser"><div class="source-browser-toolbar"><button class="icon-button source-browser-up" type="button" data-action="recovery-files-navigate" data-id="' + esc(pointId) + '" data-path="' + esc(parentPath || "") + '" aria-label="Open parent retained directory"' + (currentPath ? "" : " disabled") + '>↑</button><nav class="source-browser-breadcrumbs" aria-label="Retained backup path">' + recoveryFileBreadcrumbs(pointId, currentPath) + '</nav></div><div class="source-browser-context"><div><span>Retained path</span><code>/' + esc(currentPath) + '</code></div><span class="source-browser-scope ' + (capabilities.supported ? "snapshot" : "readonly") + '"><span aria-hidden="true">◇</span> ' + (capabilities.supported ? "Selectable manifest" : "Manifest evidence") + '</span></div><div class="source-browser-column-head" aria-hidden="true"><span>Name</span><span>' + (capabilities.supported ? "Restore scope" : "Action") + '</span></div><div class="source-browser-entries" role="list" aria-label="Retained files and directories in ' + esc(currentPath || "backup root") + '">' + (entries.length ? entries.map((entry) => recoveryFileEntry(entry, currentPath, pointId, capabilities)).join("") : empty) + '</div><p class="source-browser-live" role="status" aria-live="polite">' + esc(entries.length + (truncated ? "+ retained entries available; partial view loaded" : " retained entries loaded")) + "</p>" + renderRecoveryRestoreSelectionTray(pointId, capabilities, truncated) + "</div></section>";
   }
@@ -3419,6 +3443,181 @@
     return '<section class="vault-dossier-section restore-rehearsals"><div class="vault-section-head"><div><h3>Restore runs</h3><p>Every attempt retains its ordered media, current handoff, physical read, file verification, and cancellation evidence.</p></div><span>' + runs.length + " run" + (runs.length === 1 ? "" : "s") + "</span></div>" + choices + renderRestoreRehearsal(selected) + "</section>";
   }
 
+  function nativeRestoreSupported(point) {
+    return point?.format_version === "tapescale-native-v2" && recoveryPointState(point) === "verified"
+      && recoveryPointRepresentation(point) === "file" && point.level === "full";
+  }
+
+  function nativeRestoreActive(run) {
+    return !RECOVERY_TERMINAL_STATES.has(run.state);
+  }
+
+  function nativeRestoreHistory(pointId) {
+    return state.data.nativeRestores.filter((run) => run.recovery_point_id === pointId)
+      .sort((a, b) => Number(nativeRestoreActive(b)) - Number(nativeRestoreActive(a)) || Date.parse(b.created_at) - Date.parse(a.created_at));
+  }
+
+  function nativeRestoreScope(paths) {
+    if (!paths.length) return '<strong>Entire backup</strong>';
+    return '<strong>' + paths.length + ' selected path' + (paths.length === 1 ? "" : "s") + '</strong><ul class="native-restore-paths">' +
+      paths.map((path) => '<li><code>' + esc(path) + '</code></li>').join("") + '</ul>';
+  }
+
+  function renderNativeRestoreRun(run) {
+    const tapes = list(run, "media_labels");
+    const captured = count(run.captured_volumes);
+    const nextTape = tapes[captured];
+    const active = nativeRestoreActive(run);
+    const cancelling = active && run.cancel_requested;
+    const title = cancelling ? "Stopping at a safe boundary" :
+      run.state === "waiting_for_media" && nextTape ? "Load tape " + (captured + 1) + " of " + tapes.length + " · " + nextTape :
+      run.state === "capturing" && nextTape ? "Reading " + nextTape :
+      run.state === "completed" ? "Files restored and verified" :
+      run.state === "restoring" ? "Extracting files" :
+      run.state === "verifying" ? "Comparing restored files" : human(run.state);
+    const tapeList = tapes.map((tape, index) =>
+      '<li class="' + (index < captured ? "done" : active && index === captured ? "current" : "") + '">' +
+      '<span>' + (index < captured ? "✓" : index + 1) + '</span><code>' + esc(tape) + '</code></li>').join("");
+    const cancel = active && !cancelling
+      ? '<button class="button button-small" type="button" data-action="cancel-native-restore" data-id="' + esc(run.id) + '">Cancel restore</button>' : "";
+    const destination = run.destination_subpath
+      ? '<div class="native-restore-destination"><small>' + (run.state === "completed" ? "Verified files" : "Destination") + '</small><code>/restore/' + esc(run.destination_subpath) + '</code></div>' : "";
+    return '<article class="native-restore"><header><strong>' + esc(title) + '</strong>' + status(human(run.state)) + '</header>' +
+      '<p>' + esc(run.detail) + '</p>' +
+      (run.state === "capturing" && run.current_volume_bytes != null ? '<strong>' + esc(bytes(run.current_volume_bytes)) + ' read from this tape</strong>' : "") +
+      (tapes.length ? '<small>' + captured + " of " + tapes.length + ' tapes captured</small><ol class="native-restore-tapes">' + tapeList + '</ol>' : "") +
+      (run.logical_bytes != null ? '<small>Restore size · ' + esc(bytes(run.logical_bytes)) + '</small>' : "") +
+      destination + '<details><summary>Restore details</summary>' + nativeRestoreScope(list(run, "requested_paths")) +
+      '<code>' + esc(run.id) + '</code></details><footer><small>Updated ' + esc(date(run.updated_at || run.created_at)) + '</small>' + cancel + '</footer></article>';
+  }
+
+  function renderNativeRestoreHistory(pointId) {
+    const runs = nativeRestoreHistory(pointId);
+    const latest = runs[0];
+    const older = runs.length > 1 ? '<details class="native-restore-older"><summary>Previous restores (' + (runs.length - 1) + ')</summary>' +
+      runs.slice(1).map(renderNativeRestoreRun).join("") + '</details>' : "";
+    return '<section class="vault-dossier-section native-restore-history" data-native-history="' + esc(pointId) + '">' +
+      (state.errors.nativeRestores ? noticeFor("nativeRestores") : "") +
+      (latest ? '<h3>Restore activity</h3>' + renderNativeRestoreRun(latest) + older : "") + '</section>';
+  }
+
+  function renderOtherNativeRestores(pointId) {
+    return '<div data-native-other>' + state.data.nativeRestores
+      .filter((run) => nativeRestoreActive(run) && run.recovery_point_id !== pointId)
+      .map((run) => '<a class="section-link" href="#restore/' + esc(encodeURIComponent(run.recovery_point_id)) + '">Restore · ' +
+        esc(human(run.state)) + ' · ' + esc(list(run, "media_labels").join(" → ")) + ' →</a>').join("") + '</div>';
+  }
+
+  function rememberNativeRestore(run) {
+    if (!run?.id || !run.recovery_point_id || !run.state) throw new Error("Refresh the Recovery vault to check whether the restore was accepted.");
+    state.data.nativeRestores = [run, ...state.data.nativeRestores.filter((item) => item.id !== run.id)];
+    render();
+    scheduleNativeRestorePoll();
+  }
+
+  function openNativeRestore(point, paths) {
+    const id = recordId(point);
+    if (!nativeRestoreSupported(point) || !Array.isArray(paths) || paths.some((path) => !retainedRestorePath(path))) {
+      toast("Cannot restore this selection", "Refresh the recovery point and review the selected paths.");
+      return;
+    }
+    if (state.errors.nativeRestores || nativeRestoreHistory(id).some(nativeRestoreActive)) {
+      toast("Check restore activity", "Refresh the Recovery vault or wait for the current restore to finish.");
+      return;
+    }
+    const tapes = recoveryPointVolumes(recoveryPointDetail(id), point).map(volumeLabel);
+    const scope = paths.slice();
+    const body = [
+      '<form id="native-restore-form">',
+      '<div class="restore-plan-point"><div><small>Recovery point</small><strong>' + esc(point.dataset_name) + '</strong><code>' + esc(date(point.recovery_time)) + '</code></div></div>',
+      '<section class="restore-plan-scope"><div><span>Restore scope</span>' + nativeRestoreScope(scope) + '</div></section>',
+      '<div class="restore-plan-media"><span>Read tapes in order</span><strong>' + esc(tapes.join(" → ") || "The worker will check the recorded tape set") + '</strong></div>',
+      '<p>Load the first tape in the original drive. The worker reads every required tape, including for selected files. Tape contents stay unchanged.</p>',
+      '<p>TapeScale restores into a new folder under <code>/restore</code> and verifies the files. Keep enough space on the restore dataset for the complete encoded archive and the restored files.</p>',
+      '<p class="notice danger" role="alert" hidden></p>',
+      '<div class="modal-foot"><button class="button button-quiet" type="button" data-action="close-modal">Cancel</button>',
+      '<button class="button button-primary" type="submit">' + (scope.length ? "Restore selected files" : "Restore entire backup") + '</button></div></form>'
+    ].join("");
+    openModal("Restore from tape", body);
+    const form = modalLayer.querySelector("#native-restore-form");
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitNativeRestore(form, id, scope);
+    });
+  }
+
+  async function submitNativeRestore(form, pointId, paths) {
+    const submit = form.querySelector('[type="submit"]');
+    if (submit.disabled) return;
+    submit.disabled = true;
+    submit.textContent = "Queuing…";
+    try {
+      const response = await request(endpoints.nativeRestores, {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ recovery_point_id: pointId, paths, actor: "Web operator" })
+      });
+      if (response?.restore?.recovery_point_id !== pointId) throw new Error("No matching restore was returned.");
+      if (form.isConnected) closeModal();
+      rememberNativeRestore(response.restore);
+      toast("Restore queued", "See Restore activity for the required tape and destination.");
+      if (state.route === "restore") main.querySelector("[data-native-history]")?.scrollIntoView({ block: "nearest" });
+    } catch (error) {
+      // A lost response can leave an accepted job. Never replay a restore on an ambiguous result.
+      const message = errorMessage(error) + " Check Restore activity before trying again.";
+      if (form.isConnected) {
+        const warning = form.querySelector('[role="alert"]');
+        warning.textContent = message;
+        warning.hidden = false;
+        submit.textContent = "Check restore activity";
+      } else toast("Check restore activity", message);
+      await loadOne("nativeRestores");
+      render();
+      scheduleNativeRestorePoll();
+    }
+  }
+
+  async function cancelNativeRestore(button) {
+    const id = button.dataset.id;
+    const current = state.data.nativeRestores.find((run) => run.id === id);
+    if (!current || !nativeRestoreActive(current) || current.cancel_requested || !window.confirm("Stop this restore at the next safe boundary?")) return;
+    button.disabled = true;
+    try {
+      const result = await request(endpoints.nativeRestores + "/" + encodeURIComponent(id) + "/cancel", { method: "POST" });
+      if (result?.restore?.id !== id) throw new Error("No matching restore was returned.");
+      rememberNativeRestore(result.restore);
+    } catch (error) {
+      button.disabled = false;
+      toast("Check restore activity", errorMessage(error));
+    }
+  }
+
+  function scheduleNativeRestorePoll() {
+    if (state.nativeRestorePollTimer) window.clearTimeout(state.nativeRestorePollTimer);
+    const active = state.data.nativeRestores.filter(nativeRestoreActive);
+    if (!active.length) return;
+    state.nativeRestorePollTimer = window.setTimeout(async () => {
+      await loadOne("nativeRestores");
+      const finished = state.data.nativeRestores.find((run) => !nativeRestoreActive(run) && active.some((prior) => prior.id === run.id));
+      if (finished) toast("Restore " + human(finished.state), finished.detail);
+      // Preserve the current file selection, keyboard focus and scroll position while reading tapes.
+      if (state.route === "restore") {
+        const id = recordId(selectedRecoveryPoint());
+        const history = main.querySelector("[data-native-history]");
+        const others = main.querySelector("[data-native-other]");
+        if (history && history.dataset.nativeHistory === id) {
+          const oldRun = active.find((run) => run.recovery_point_id === id);
+          const current = nativeRestoreHistory(id)[0];
+          if (oldRun?.updated_at !== current?.updated_at || state.errors.nativeRestores || history.querySelector(".notice")) {
+            history.outerHTML = renderNativeRestoreHistory(id);
+          }
+        }
+        if (others) others.outerHTML = renderOtherNativeRestores(id);
+      }
+      scheduleNativeRestorePoll();
+    }, 3500);
+  }
+
   function renderRecoveryPointDossier(summary) {
     const id = recordId(summary);
     const detail = recoveryPointDetail(id);
@@ -3430,7 +3629,8 @@
     const artifacts = detail ? list(detail, "artifacts") : [];
     const events = detail ? list(detail, "events") : [];
     const origin = detail && detail.origin && typeof detail.origin === "object" ? detail.origin : {};
-    const nativeRestorePending = String(pick(point, "format_version") || "").startsWith("tapescale-native-v") || String(pick(origin, "engine_name") || "") === "TapeScale Native";
+    const native = nativeRestoreSupported(point);
+    const nativeRestorePending = !native && (String(pick(point, "format_version") || "").startsWith("tapescale-native-v") || String(pick(origin, "engine_name") || "") === "TapeScale Native");
     const pointState = recoveryPointState(point);
     const pointVerified = pointState === "verified";
     const detailError = state.errors["recoveryPoint:" + id];
@@ -3457,18 +3657,21 @@
     const retiredLegacy = pick(coverage, "legacy_format_retired") === true;
     const restoreBoundary = !pointVerified
       ? '<div class="vault-plan-boundary"><strong>Not a valid recovery point</strong><span>' + (retiredLegacy ? "This Bacula-era point was retired during the Native v1 migration because no valid legacy media remain. Its records are audit history only." : "This outcome is not verified. Recovery planning and execution are unavailable.") + '</span></div>'
+      : !detail ? ""
+      : native ? '<div class="vault-plan-boundary"><strong>Restore from tape</strong><span>Choose files and folders below or restore everything. Each restore goes into a separate folder on your restore dataset.</span></div>'
       : nativeRestorePending
         ? '<div class="vault-plan-boundary"><strong>Offline recovery available · in-console restore pending</strong><span>This DAR recovery point is cataloged, browseable, and physically read back. Use the independent tapescale-recovery utility on a recovery host; this console will not dispatch native restore yet.</span></div>'
         : '<div class="vault-plan-boundary"><strong>Legacy restore path</strong><span>Planning and execution are offered only when the server returns an exact compatible legacy restore contract.</span></div>';
-    const planAction = pointVerified ? '<button class="button button-primary" type="button" data-action="open-restore-plan" data-id="' + esc(id) + '">' + (nativeRestorePending ? "Review plan · recover offline" : "Plan a legacy restore") + '</button>' : "";
-    return '<article class="panel vault-dossier"><header class="vault-dossier-hero"><div><span class="vault-kicker">Recovery point · ' + esc(human(representation)) + '</span><div class="vault-dossier-title"><h2>' + esc(label(dataset)) + '</h2>' + status(pointState) + '</div><p class="mono">' + esc(id) + '</p><span>' + esc(date(pick(point, "recovery_time", "created_at"))) + " · " + esc(human(pick(point, "level") || "unknown")) + ' backup</span></div><div class="vault-dossier-actions"><button class="button button-quiet" type="button" data-action="download-recovery-evidence" data-id="' + esc(id) + '">Download evidence</button>' + planAction + '</div></header>' + restoreBoundary + feedback + renderRecoveryPointFiles(id) + renderRestoreRehearsals(id) + '<section class="vault-proof-grid">' + renderVaultProof("Full media readback", fullReadback, verifications.length ? "Recorded independently of write completion" : "Loading verification evidence") + renderVaultProof("Isolated restore test", restoreTest, verifications.length ? "Application recovery evidence" : "Loading verification evidence") + renderVaultProof("Required media", volumes.length ? "recorded" : "missing", volumes.length + " cartridge" + (volumes.length === 1 ? "" : "s") + " in read order") + renderVaultProof("Dependencies", dependencies.length ? "required" : "ready", dependencies.length ? dependencies.length + " prerequisite recovery point(s)" : "No earlier recovery point required") + '</section><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Required media in read order</h3><p>Load cartridges in this exact volume sequence. Engine record boundaries are retained for reconstruction.</p></div><span>' + volumes.length + " volume" + (volumes.length === 1 ? "" : "s") + '</span></div>' + renderRecoveryVolumes(volumes) + '</section><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Verification evidence</h3><p>Write completion, full readback, and restore testing remain separate claims.</p></div><span>' + verifications.length + " record" + (verifications.length === 1 ? "" : "s") + '</span></div>' + renderRecoveryVerifications(verifications) + '</section><div class="vault-two-column"><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Recovery contract</h3><p>The durable identity and retention boundary.</p></div></div><dl class="vault-facts">' + facts.map(([name, value]) => "<dt>" + esc(name) + '</dt><dd class="' + (/hash|manifest|lineage|format/i.test(name) ? "mono" : "") + '">' + esc(value) + "</dd>").join("") + '</dl>' + (Object.keys(coverage).length ? '<details class="vault-json"><summary>Recorded coverage</summary><pre>' + esc(JSON.stringify(coverage, null, 2)) + "</pre></details>" : "") + '</section><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Dependencies & holds</h3><p>Every prerequisite remains visible before planning.</p></div></div><h4>Dependencies</h4>' + renderDependencyList(dependencies, "This is a self-contained full recovery point.") + '<h4>Active holds</h4>' + renderDependencyList(holds, "No active hold was returned.") + '</section></div><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Origin & retained evidence</h3><p>Correlation data for the job, physical exercise, catalog, and content-addressed artifacts.</p></div></div><div class="vault-origin-grid"><div><h4>Origin</h4>' + renderOrigin(origin, point) + '</div><div><h4>Artifacts</h4>' + renderRecoveryArtifacts(artifacts) + "</div></div>" + renderRecoveryEventsForVault(events) + "</section></article>";
+    const planAction = pointVerified && detail ? '<button class="button button-primary" type="button" data-action="open-restore-plan" data-id="' + esc(id) + '">' + (native ? "Restore entire backup" : nativeRestorePending ? "Review plan · recover offline" : "Plan a legacy restore") + '</button>' : "";
+    return '<article class="panel vault-dossier"><header class="vault-dossier-hero"><div><span class="vault-kicker">Recovery point · ' + esc(human(representation)) + '</span><div class="vault-dossier-title"><h2>' + esc(label(dataset)) + '</h2>' + status(pointState) + '</div><p class="mono">' + esc(id) + '</p><span>' + esc(date(pick(point, "recovery_time", "created_at"))) + " · " + esc(human(pick(point, "level") || "unknown")) + ' backup</span></div><div class="vault-dossier-actions"><button class="button button-quiet" type="button" data-action="download-recovery-evidence" data-id="' + esc(id) + '">Download evidence</button>' + planAction + '</div></header>' + restoreBoundary + feedback + (native ? renderNativeRestoreHistory(id) : "") + renderRecoveryPointFiles(id) + (native || !detail ? "" : renderRestoreRehearsals(id)) + '<section class="vault-proof-grid">' + renderVaultProof("Full media readback", fullReadback, verifications.length ? "Recorded independently of write completion" : "Loading verification evidence") + renderVaultProof("Isolated restore test", restoreTest, verifications.length ? "Application recovery evidence" : "Loading verification evidence") + renderVaultProof("Required media", volumes.length ? "recorded" : "missing", volumes.length + " cartridge" + (volumes.length === 1 ? "" : "s") + " in read order") + renderVaultProof("Dependencies", dependencies.length ? "required" : "ready", dependencies.length ? dependencies.length + " prerequisite recovery point(s)" : "No earlier recovery point required") + '</section><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Required media in read order</h3><p>Load cartridges in this exact volume sequence. Engine record boundaries are retained for reconstruction.</p></div><span>' + volumes.length + " volume" + (volumes.length === 1 ? "" : "s") + '</span></div>' + renderRecoveryVolumes(volumes) + '</section><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Verification evidence</h3><p>Write completion, full readback, and restore testing remain separate claims.</p></div><span>' + verifications.length + " record" + (verifications.length === 1 ? "" : "s") + '</span></div>' + renderRecoveryVerifications(verifications) + '</section><div class="vault-two-column"><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Recovery contract</h3><p>The durable identity and retention boundary.</p></div></div><dl class="vault-facts">' + facts.map(([name, value]) => "<dt>" + esc(name) + '</dt><dd class="' + (/hash|manifest|lineage|format/i.test(name) ? "mono" : "") + '">' + esc(value) + "</dd>").join("") + '</dl>' + (Object.keys(coverage).length ? '<details class="vault-json"><summary>Recorded coverage</summary><pre>' + esc(JSON.stringify(coverage, null, 2)) + "</pre></details>" : "") + '</section><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Dependencies & holds</h3><p>Every prerequisite remains visible before planning.</p></div></div><h4>Dependencies</h4>' + renderDependencyList(dependencies, "This is a self-contained full recovery point.") + '<h4>Active holds</h4>' + renderDependencyList(holds, "No active hold was returned.") + '</section></div><section class="vault-dossier-section"><div class="vault-section-head"><div><h3>Origin & retained evidence</h3><p>Correlation data for the job, physical exercise, catalog, and content-addressed artifacts.</p></div></div><div class="vault-origin-grid"><div><h4>Origin</h4>' + renderOrigin(origin, point) + '</div><div><h4>Artifacts</h4>' + renderRecoveryArtifacts(artifacts) + "</div></div>" + renderRecoveryEventsForVault(events) + "</section></article>";
   }
 
   function renderRestore() {
     const points = orderedRecoveryPoints();
-    let html = pageHead("Recovery vault", "Browse durable recovery points and retained media evidence. Native offline recovery is available with tapescale-recovery; in-console restore remains pending.", refreshButton()) + noticeFor("recoveryPoints") + noticeFor("restoreRehearsals");
+    let html = pageHead("Recovery vault", "Browse files and restore verified Native v2 backups from tape.", refreshButton()) + noticeFor("recoveryPoints") + noticeFor("restoreRehearsals");
     if (!points.length) return html + empty("No recovery points", state.errors.recoveryPoints ? "Recovery points could not be loaded." : "A verified Full backup or physical recovery exercise will create the first durable recovery point.", '<a class="button button-primary" href="#jobs">Open Backup Center</a> <a class="button button-quiet" href="#recovery-lab">Open recovery exercise</a>');
     const selected = selectedRecoveryPoint();
+    html += renderOtherNativeRestores(recordId(selected));
     const verifiedPoints = points.filter((point) => recoveryPointState(point) === "verified");
     const verified = verifiedPoints.length;
     const tapes = new Set(points.flatMap(recoveryPointMediaLabels));
@@ -3579,6 +3782,23 @@
     return (left === undefined || left === null ? null : left) === (right === undefined || right === null ? null : right);
   }
 
+  function detectedCartridgeId(drive) {
+    const health = objectValue(drive, "health");
+    return health.loaded_tape_identity_status === "known" && health.loaded_tape_identity_verified === true
+      ? String(health.loaded_cartridge_id || "") : "";
+  }
+
+  function loadedPreparationMatches(drive, item) {
+    if (!drive || !item || recoveryDriveSafetyBlocker(drive) || recoveryMediaSafetyBlocker(item)) return false;
+    const id = recordId(item);
+    const identity = "TS-PREP-V1-" + id;
+    return Boolean(id) && detectedCartridgeId(drive) === id
+      && drive.health.loaded_tape_volume_name === identity
+      && loadedTapeGeneration(drive) === Number(item.media_generation)
+      && item.health_status === "qualified_scratch" && item.identity_status === "reconciled"
+      && item.on_tape_identity === identity;
+  }
+
   function recoveryQualificationTupleMatches(run, drive, item) {
     if (!run || !drive || !item) return false;
     return String(pick(run, "drive_id") || "") === recordId(drive)
@@ -3599,7 +3819,7 @@
   }
 
   function recoveryQualificationMatches(run, drive, item) {
-    if (!recoveryQualificationTupleMatches(run, drive, item)) return false;
+    if (!recoveryQualificationTupleMatches(run, drive, item) || !loadedPreparationMatches(drive, item)) return false;
     const latest = state.data.qualificationRuns
       .filter((candidate) => recoveryQualificationTupleMatches(candidate, drive, item))
       .sort((left, right) => {
@@ -4328,6 +4548,15 @@
     const detail = recoveryPointDetail(id);
     const point = detail && detail.recovery_point && typeof detail.recovery_point === "object" ? detail.recovery_point : summary;
     const requestedSelection = selection || { kind: "complete_point", paths: [] };
+    if (!detail || recoveryPointState(point) !== "verified") {
+      toast("Recovery point unavailable", "Refresh the selected recovery point to check its verification record.");
+      return;
+    }
+    if (nativeRestoreSupported(point)) {
+      if (requestedSelection.kind === "selected_paths" && (!requestedSelection.paths?.length || !recoveryFileSelectionCapabilities(id).supported)) return;
+      openNativeRestore(point, requestedSelection.paths);
+      return;
+    }
     const draft = recoveryPointPlanDraft(point, requestedSelection);
     if (requestedSelection.kind === "selected_paths") draft.mode = "file_archive";
     state.restorePlanDrafts[id] = draft;
@@ -5570,7 +5799,8 @@
     const blockers = readiness && Array.isArray(readiness.blockers) ? readiness.blockers : [];
     const priority = [
       "request_not_waiting_for_media", "profile_wrong_workflow", "profile_disabled",
-      "profile_safety_contract_invalid", "snapshot_unavailable", "setup_test_required",
+      "profile_safety_contract_invalid", "snapshot_unavailable",
+      "loaded_tape_generation_mismatch", "loaded_tape_preparation_required", "loaded_tape_identity_unknown", "setup_test_required",
       "resource_busy", "no_tape_drive",
       "drive_not_present", "drive_inaccessible", "drive_identity_unconfirmed",
       "drive_identity_ambiguous", "drive_path_changed", "drive_observation_stale",
@@ -5598,13 +5828,17 @@
     if (action === "open_backup" || ["request_not_waiting_for_media", "profile_wrong_workflow", "profile_disabled"].includes(code)) {
       return { kind: "close", heading: "This backup cannot accept a tape", label: "Return to backup" };
     }
+    if (["loaded_tape_generation_mismatch", "loaded_tape_preparation_required", "setup_test_required"].includes(code) && action === "load_tape") {
+      return { kind: "refresh", heading: "Load the next prepared scratch tape", label: "Check again" };
+    }
     if (action === "prepare_tape" || ["no_registered_media", "setup_test_required", "media_write_unverified"].includes(code)) {
+      const pair = ["setup_test_required", "loaded_tape_generation_mismatch", "loaded_tape_preparation_required"].includes(code);
       return {
         kind: "prepare",
         heading: "Prepare a scratch tape",
         label: "Prepare loaded tape",
-        driveId: code === "setup_test_required" ? resourceId : "",
-        mediaId: code === "setup_test_required" ? relatedResourceId : code === "media_write_unverified" ? resourceId : ""
+        driveId: pair || code === "loaded_tape_identity_unknown" ? resourceId : "",
+        mediaId: pair ? relatedResourceId : code === "media_write_unverified" ? resourceId : ""
       };
     }
     if (["open_media", "choose_other_tape", "reconcile_media"].includes(action) || ["no_media_in_pool", "media_wrong_pool", "media_protected", "media_worm", "media_identity_conflict", "media_ineligible"].includes(code)) {
@@ -5621,7 +5855,7 @@
 
   function backupReadinessAction(remediation, scope, id) {
     if (remediation.kind === "prepare") return '<button class="button button-primary button-small" type="button" data-action="prepare-backup-tape" data-' + scope + '-id="' + esc(id) + '"' + (remediation.driveId ? ' data-drive-id="' + esc(remediation.driveId) + '"' : "") + (remediation.mediaId ? ' data-media-id="' + esc(remediation.mediaId) + '"' : "") + '>' + esc(remediation.label) + "</button>";
-    if (remediation.kind === "choose_snapshot") return '<button class="button button-primary button-small" type="button" data-action="choose-backup-snapshot">' + esc(remediation.label) + "</button>";
+    if (remediation.kind === "choose_snapshot") return '<button class="button button-primary button-small" type="button" data-action="choose-backup-snapshot" data-' + scope + '-id="' + esc(id) + '">' + esc(remediation.label) + "</button>";
     if (remediation.kind === "media" || remediation.kind === "drive") return '<a class="button button-primary button-small" href="' + esc(remediation.href) + '">' + esc(remediation.label) + "</a>";
     if (remediation.kind === "close") return '<button class="button button-primary button-small" type="button" data-action="close-modal">' + esc(remediation.label) + "</button>";
     return "";
@@ -5651,6 +5885,57 @@
   function sourceBrowserSnapshotPath(path) {
     const segments = String(path || "").split("/").filter(Boolean);
     return segments.some((segment, index) => segment === ".zfs" && segments[index + 1] === "snapshot" && Boolean(segments[index + 2]));
+  }
+
+  function sourceSnapshotScope(path) {
+    const parts = String(path || "").split("/");
+    const index = parts.findIndex((part, i) => part === ".zfs" && parts[i + 1] === "snapshot");
+    if (index < 0 || !parts[index + 2]) return null;
+    return {
+      directory: parts.slice(0, index + 2).join("/"),
+      snapshot: parts[index + 2],
+      folder: parts.slice(index + 3).join("/")
+    };
+  }
+
+  // Directory mtimes describe the source tree, not ZFS snapshot creation.
+  // Only compare unambiguous TrueNAS-style dates in the names themselves.
+  function snapshotNameTimestamp(name) {
+    const match = String(name || "").match(/(?:^|[-_])(\d{4})-(\d{2})-(\d{2})[_T](\d{2})[-:](\d{2})(?:[-:](\d{2}))?$/);
+    if (!match) return null;
+    const [, year, month, day, hour, minute, second] = match.map(Number);
+    const value = new Date(Date.UTC(year, month - 1, day, hour, minute, second || 0));
+    if (value.getUTCFullYear() !== year || value.getUTCMonth() + 1 !== month || value.getUTCDate() !== day
+      || value.getUTCHours() !== hour || value.getUTCMinutes() !== minute || value.getUTCSeconds() !== (second || 0)) return null;
+    return value.getTime();
+  }
+
+  function snapshotSuggestion(directory, entries, truncated, previous) {
+    if (truncated || !/(^|\/)\.zfs\/snapshot$/.test(directory)) return null;
+    const choices = entries.filter((entry) => sourceBrowserEntryKind(entry) === "directory" && entry.navigable !== false
+      && entry.path === sourceBrowserJoin(directory, entry.name) && !entry.name.includes("/"));
+    const dated = choices.map((entry) => ({ entry, time: snapshotNameTimestamp(entry.name) }))
+      .filter((choice) => choice.time !== null).sort((a, b) => b.time - a.time);
+    if (dated.length > 1 && dated[0].time === dated[1].time) return null;
+    const choice = dated.length ? dated[0].entry : choices.length === 1 ? choices[0] : null;
+    if (!choice) return null;
+    const prior = previous && previous.directory === directory ? previous : null;
+    if (prior && choice.name === prior.snapshot) return null;
+    return { path: sourceBrowserJoin(choice.path, prior && prior.folder), title: choices.length === 1 ? "Only snapshot" : "Latest dated snapshot by name" };
+  }
+
+  function sourceBrowserShortcuts(currentPath, entries, truncated) {
+    if (sourceBrowserTarget.inputId !== "backup-source-subpath" || sourceBrowserSnapshotPath(currentPath)) return "";
+    const previous = sourceBrowserTarget.previous;
+    if (/(^|\/)\.zfs\/snapshot$/.test(currentPath)) {
+      const suggestion = snapshotSuggestion(currentPath, entries, truncated, previous);
+      if (!suggestion) return "";
+      return '<div class="snapshot-shortcut"><div><strong>' + esc(suggestion.title) + '</strong><code>' + esc(suggestion.path) + '</code></div><button type="button" class="button button-small button-primary" data-action="use-snapshot" data-path="' + esc(suggestion.path) + '">Use this snapshot</button></div>';
+    }
+    const atZfs = /(^|\/)\.zfs$/.test(currentPath);
+    if (!atZfs && !entries.some((entry) => entry.name === ".zfs" && sourceBrowserEntryKind(entry) === "directory")) return "";
+    const path = sourceBrowserJoin(currentPath, atZfs ? "snapshot" : ".zfs/snapshot");
+    return '<div class="snapshot-shortcut"><div><strong>Back up this dataset</strong><small>Choose a snapshot or a folder within it.</small></div><button type="button" class="button button-small button-primary" data-action="source-browser-navigate" data-path="' + esc(path) + '">View snapshots</button></div>';
   }
 
   function sourceBrowserBreadcrumbs(path) {
@@ -5717,7 +6002,9 @@
         : sourceBrowserReadOnly === true
         ? '<span class="source-browser-scope readonly"><span aria-hidden="true">✓</span> Read-only source</span>'
         : '<span class="source-browser-scope caution"><span aria-hidden="true">i</span> Checked when saved</span>';
-    const empty = '<div class="source-browser-empty"><span aria-hidden="true">□</span><strong>This directory is empty</strong><small>Choose a different folder or use this empty scope intentionally.</small></div>';
+    const empty = backupPlanSelection && /(^|\/)\.zfs\/snapshot$/.test(currentPath)
+      ? '<div class="source-browser-empty"><strong>No snapshots visible</strong><small>Create or expose a snapshot for this dataset on TrueNAS. Keep it available through verification.</small><button class="button button-small" type="button" data-action="source-browser-navigate" data-path="' + esc(currentPath) + '">Check again</button></div>'
+      : '<div class="source-browser-empty"><span aria-hidden="true">□</span><strong>This directory is empty</strong><small>Choose another folder or select this empty folder.</small></div>';
     const partialWarning = truncated
       ? '<div class="notice warning source-browser-partial"><span class="notice-icon" aria-hidden="true">!</span><div class="notice-copy"><strong>Showing the first ' + esc(entryLimit) + ' entries in this folder</strong><span>This is a partial browser view. The folder is still selectable, you can type a known snapshot path in the field, and the backup itself has no TapeScale total file-count limit.</span></div></div>'
       : "";
@@ -5726,34 +6013,42 @@
       : backupPlanSelection && !snapshot
         ? "Open a folder inside .zfs/snapshot/<snapshot-name> before selecting it."
         : "";
-    panel.innerHTML = '<div class="source-browser-toolbar"><button class="icon-button source-browser-up" type="button" data-action="source-browser-navigate" data-path="' + esc(parentPath || "") + '" aria-label="Open parent directory"' + (currentPath ? "" : " disabled") + '>↑</button><nav class="source-browser-breadcrumbs" aria-label="Source path">' + sourceBrowserBreadcrumbs(currentPath) + '</nav><button class="icon-button" type="button" data-action="close-source-browser" aria-label="Close source browser">&times;</button></div><div class="source-browser-context"><div><span>Browsing</span><code>/source' + (currentPath ? "/" + esc(currentPath) : "") + '</code></div>' + scopeBadge + '</div>' + partialWarning + '<div class="source-browser-column-head" aria-hidden="true"><span>Name</span><span>Open</span></div><div class="source-browser-entries" role="list" aria-label="Files and directories in ' + esc(currentPath || "source root") + '">' + (entries.length ? entries.map((entry) => sourceBrowserEntry(entry, currentPath)).join("") : empty) + '</div><div class="source-browser-footer"><div class="source-browser-selection"><span>Selected folder</span><strong>' + esc(currentPath || "Open a folder to select it") + '</strong><small>' + esc(sourceBrowserSelectable ? "Everything inside this folder will be included in the Full backup." : selectionBlocker) + '</small></div><button class="button button-primary" type="button" data-action="select-source-directory"' + (sourceBrowserSelectable ? "" : ' disabled title="' + esc(selectionBlocker) + '"') + '>Select this folder</button></div><p class="source-browser-live" id="source-browser-live" role="status" aria-live="polite">' + esc(entries.length + (truncated ? "+ entries available; partial view loaded" : " entries loaded")) + "</p>";
+    panel.innerHTML = '<div class="source-browser-toolbar"><button class="icon-button source-browser-up" type="button" data-action="source-browser-navigate" data-path="' + esc(parentPath || "") + '" aria-label="Open parent directory"' + (currentPath ? "" : " disabled") + '>↑</button><nav class="source-browser-breadcrumbs" aria-label="Source path">' + sourceBrowserBreadcrumbs(currentPath) + '</nav><button class="icon-button" type="button" data-action="close-source-browser" aria-label="Close source browser">&times;</button></div><div class="source-browser-context"><div><span>Browsing</span><code>/source' + (currentPath ? "/" + esc(currentPath) : "") + '</code></div>' + scopeBadge + '</div>' + sourceBrowserShortcuts(currentPath, entries, truncated) + partialWarning + '<div class="source-browser-column-head" aria-hidden="true"><span>Name</span><span>Open</span></div><div class="source-browser-entries" role="list" aria-label="Files and directories in ' + esc(currentPath || "source root") + '">' + (entries.length ? entries.map((entry) => sourceBrowserEntry(entry, currentPath)).join("") : empty) + '</div><div class="source-browser-footer"><div class="source-browser-selection"><span>Selected folder</span><strong>' + esc(currentPath || "Open a folder to select it") + '</strong><small>' + esc(sourceBrowserSelectable ? "Everything inside this folder will be included in the Full backup." : selectionBlocker) + '</small></div><button class="button button-primary" type="button" data-action="select-source-directory"' + (sourceBrowserSelectable ? "" : ' disabled title="' + esc(selectionBlocker) + '"') + '>Select this folder</button></div><p class="source-browser-live" id="source-browser-live" role="status" aria-live="polite">' + esc(entries.length + (truncated ? "+ entries available; partial view loaded" : " entries loaded")) + "</p>";
   }
 
-  async function loadSourceBrowser(path, focusEntries) {
+  async function loadSourceBrowser(path, focusEntries, selectSnapshot) {
     const panel = document.getElementById(sourceBrowserTarget.panelId);
     if (!panel) return;
     const requestNumber = ++sourceBrowserRequest;
     const requestedPath = String(path || "");
+    sourceBrowserSelectable = false;
     panel.innerHTML = '<div class="source-browser-loading" role="status"><span class="spinner" aria-hidden="true"></span><strong>Opening folder…</strong><small>/source' + (requestedPath ? "/" + esc(requestedPath) : "") + "</small></div>";
     try {
       const query = requestedPath ? "?path=" + encodeURIComponent(requestedPath) : "";
       const payload = await request(sourceBrowserEndpoint + query);
-      if (requestNumber !== sourceBrowserRequest) return;
+      if (requestNumber !== sourceBrowserRequest || !panel.isConnected || panel.hidden) return;
+      if (selectSnapshot && (payload?.current_path !== requestedPath || !sourceBrowserSnapshotPath(requestedPath) || payload.selectable === false)) {
+        throw new Error("The selected snapshot folder is unavailable. Choose an accessible folder.");
+      }
       renderSourceBrowser(payload || {}, requestedPath);
+      if (selectSnapshot) {
+        selectSourceDirectory();
+        return;
+      }
       if (focusEntries) {
         const firstEntry = panel.querySelector("button.source-browser-name, .source-browser-entry button, .source-browser-up:not([disabled]), .source-browser-crumb");
         if (firstEntry) firstEntry.focus();
       }
     } catch (error) {
       if (requestNumber !== sourceBrowserRequest || !document.getElementById(sourceBrowserTarget.panelId)) return;
-      panel.innerHTML = '<div class="source-browser-error" role="alert"><span aria-hidden="true">!</span><div><strong>Could not open this directory</strong><p>' + esc(errorMessage(error)) + '</p><button class="button button-quiet button-small" type="button" data-action="source-browser-navigate" data-path="' + esc(requestedPath) + '">Try again</button></div></div>';
+      panel.innerHTML = '<div class="source-browser-error" role="alert"><span aria-hidden="true">!</span><div><strong>Could not open this directory</strong><p>' + esc(errorMessage(error)) + '</p><button class="button button-quiet button-small" type="button" data-action="source-browser-navigate" data-path="' + esc(requestedPath) + '">Try again</button><button class="button button-quiet button-small" type="button" data-action="source-browser-navigate" data-path="' + esc(sourceBrowserParent(requestedPath)) + '">Parent folder</button><button class="button button-quiet button-small" type="button" data-action="source-browser-navigate" data-path="">Browse from root</button></div></div>';
     }
   }
 
-  function openSourceBrowser(targetKind) {
+  function openSourceBrowser(targetKind, previous) {
     sourceBrowserTarget = targetKind === "recovery"
       ? { inputId: "recovery-source-subpath", panelId: "recovery-source-browser", summaryId: "recovery-source-selection", nameId: "recovery-profile-name" }
-      : { inputId: "backup-source-subpath", panelId: "backup-source-browser", summaryId: "backup-source-selection", nameId: "backup-profile-name" };
+      : { inputId: "backup-source-subpath", panelId: "backup-source-browser", summaryId: "backup-source-selection", nameId: "backup-profile-name", previous };
     const panel = document.getElementById(sourceBrowserTarget.panelId);
     const input = document.getElementById(sourceBrowserTarget.inputId);
     const toggle = document.querySelector('[data-action="open-source-browser"][data-browser-target="' + (targetKind === "recovery" ? "recovery" : "backup") + '"]');
@@ -5762,10 +6057,11 @@
     if (toggle) toggle.setAttribute("aria-expanded", "true");
     const modal = modalLayer.querySelector(".modal");
     if (modal) modal.classList.add("source-browser-modal");
-    loadSourceBrowser(input.value.trim(), true);
+    loadSourceBrowser(previous ? previous.directory : input.value.trim(), !previous);
   }
 
   function closeSourceBrowser() {
+    sourceBrowserRequest += 1;
     const panel = document.getElementById(sourceBrowserTarget.panelId);
     const toggle = document.querySelector('[data-action="open-source-browser"][aria-controls="' + sourceBrowserTarget.panelId + '"]');
     if (panel) panel.hidden = true;
@@ -5787,10 +6083,18 @@
     }
     closeSourceBrowser();
     const name = document.getElementById(sourceBrowserTarget.nameId);
+    const scope = sourceSnapshotScope(sourceBrowserPath);
+    if (scope && name && sourceBrowserTarget.inputId === "backup-source-subpath" && (!name.value.trim() || name.value === name.dataset.suggested)) {
+      const folder = scope.folder || scope.directory.replace(/\/?\.zfs\/snapshot$/, "");
+      name.value = [folder.split("/").pop(), scope.snapshot].filter(Boolean).join(" · ").slice(0, 128);
+      name.dataset.suggested = name.value;
+    }
     if (name && !name.value.trim()) name.focus();
   }
 
-  function openBackupProfile() {
+  function openBackupProfile(profileId) {
+    const profile = state.data.backupProfiles.find((item) => recordId(item) === profileId);
+    const previous = sourceSnapshotScope(pick(profile, "source_subpath", "source_path", "logical_root"));
     const timezone = (() => {
       try {
         return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -5825,8 +6129,17 @@
     sourceBrowserSelectable = false;
     sourceBrowserTarget = { inputId: "backup-source-subpath", panelId: "backup-source-browser", summaryId: "backup-source-selection", nameId: "backup-profile-name" };
     openModal("Choose snapshot to back up", body);
-    updateBackupProfileOptions(document.querySelector("#backup-profile-form"));
-    document.querySelector("#backup-profile-name").focus();
+    const form = document.querySelector("#backup-profile-form");
+    if (previous) {
+      const mode = backupCompressionMode(profile);
+      if (Array.from(form.elements.compression_mode.options).some((option) => option.value === mode)) form.elements.compression_mode.value = mode;
+      if (profile.retention_days) form.elements.retention_days.value = profile.retention_days;
+      if (profile.media_pool_id && Array.from(form.elements.media_pool_id.options).some((option) => option.value === profile.media_pool_id)) {
+        form.elements.media_pool_id.value = profile.media_pool_id;
+      }
+    }
+    updateBackupProfileOptions(form);
+    openSourceBrowser("backup", previous);
   }
 
   function updateBackupProfileOptions(form) {
@@ -6162,7 +6475,10 @@
     }).join("");
     const mediaOptions = eligibleMedia.map((item) => '<option value="' + esc(recordId(item)) + '" data-label="' + esc(mediaName(item)) + '"' + (selectedMedia && recordId(selectedMedia) === recordId(item) ? " selected" : "") + '>' + esc(mediaName(item)) + " · " + esc(label(pick(item, "media_format", "media_generation"))) + "</option>").join("");
     const blocked = pairs.length === 0;
-    const remediation = backupReadinessRemediation(readiness);
+    let remediation = backupReadinessRemediation(readiness);
+    if (remediation.kind === "prepare" && (readbackMedia || nextMedia)) {
+      remediation = { kind: "refresh", heading: readbackMedia ? "Load the requested archive tape" : "Load the next prepared scratch tape" };
+    }
     const primaryAction = backupReadinessAction(remediation, "run", runId);
     const blockedNotice = blocked ? '<div class="backup-readiness blocked"><span aria-hidden="true">!</span><div><strong>' + esc(remediation.heading) + '</strong><p>' + esc(backupServerReadinessMessage(readiness)) + '</p><div class="backup-readiness-actions">' + primaryAction + '<button class="button button-quiet button-small" type="button" data-action="refresh-backup-readiness" data-run-id="' + esc(runId) + '">Check again</button></div></div></div>' : "";
     const archiveVolumes = backupRunVolumes(run);
@@ -6320,7 +6636,7 @@
     }
   }
 
-  function prepareBackupTape(button) {
+  async function prepareBackupTape(button) {
     const pending = {
       profileId: String(button.dataset.profileId || ""),
       runId: String(button.dataset.runId || ""),
@@ -6328,7 +6644,7 @@
       cartridgeId: String(button.dataset.mediaId || "")
     };
     state.pendingBackupSetup = null;
-    if (openTapeInitialization({ dataset: { driveId: String(button.dataset.driveId || ""), mediaId: String(button.dataset.mediaId || "") } }) === true) state.pendingBackupSetup = pending;
+    if (await refreshTapeInitialization(button)) state.pendingBackupSetup = pending;
   }
 
   async function refreshBackupReadiness(button) {
@@ -6352,7 +6668,8 @@
     } catch (_) {
       return false;
     }
-    if (!readiness.candidates.length) return false;
+    if (state.pendingBackupSetup !== pending || !readiness.candidates.some((candidate) =>
+      String(candidate.drive_id) === pending.driveId && String(candidate.cartridge_id) === pending.cartridgeId)) return false;
     state.pendingBackupSetup = null;
     const target = pending.runId ? "#jobs/" + encodeURIComponent(pending.runId) : "#jobs";
     const reopen = () => {
@@ -6408,6 +6725,24 @@
       errorBox.hidden = false;
       submit.disabled = false;
       submit.textContent = "Request cancellation";
+    }
+  }
+
+  async function releaseSpool(button) {
+    const id = button.dataset.id;
+    if (!window.confirm("Permanently remove this attempt’s temporary archive packs from the spool? Keep them if you need to investigate or salvage this backup. The source, tapes, recovery points and job history will stay intact.")) return;
+    button.disabled = true;
+    try {
+      await request(endpoints.backupRuns + "/" + encodeURIComponent(id) + "/release-spool", {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm_release: true, actor_label: "Web operator" })
+      });
+      await loadBackupRunDetail(id, true);
+      scheduleBackupRunPoll();
+    } catch (error) {
+      button.disabled = false;
+      toast("Could not queue spool cleanup", errorMessage(error));
     }
   }
 
@@ -6497,7 +6832,8 @@
     const active = orderedBackupRuns().filter(backupRunActive);
     const selected = state.route === "jobs" ? selectedBackupRun() : null;
     if (selected && backupRunActive(selected) && !active.some((run) => recordId(run) === recordId(selected))) active.push(selected);
-    if (!active.length) {
+    const releasing = selected && state.data.backupRunDetails[recordId(selected)]?.spool_release?.state === "queued";
+    if (!active.length && !releasing) {
       state.backupRunPollTimer = null;
       return;
     }
@@ -6507,7 +6843,7 @@
       const currentActive = orderedBackupRuns().filter(backupRunActive);
       if (currentActive.some(backupWaitingForOperator)) await Promise.all([loadOne("drives"), loadOne("media")]);
       const selected = state.route === "jobs" ? selectedBackupRun() : null;
-      if (selected && backupRunActive(selected)) await loadBackupRunDetail(recordId(selected), true, false);
+      if (selected && (backupRunActive(selected) || releasing)) await loadBackupRunDetail(recordId(selected), true, false);
       const completed = state.data.backupRuns.find((run) => previouslyActive.has(recordId(run)) && !backupRunActive(run));
       if (completed) {
         await Promise.all([loadOne("overview"), loadOne("recoveryPoints")]);
@@ -6885,7 +7221,8 @@
   }
 
   function tapeInitializeMedia(driveId) {
-    const eligible = qualificationMedia();
+    const loadedId = detectedCartridgeId(state.data.drives.find((drive) => recordId(drive) === driveId));
+    const eligible = qualificationMedia().filter((item) => !loadedId || recordId(item) === loadedId);
     const active = activeQualificationForDrive(driveId);
     const activeCartridge = active && state.data.media.find((item) => recordId(item) === String(pick(active, "cartridge_id")));
     if (!activeCartridge || eligible.some((item) => recordId(item) === recordId(activeCartridge))) return eligible;
@@ -6894,7 +7231,7 @@
 
   function tapeInitializeCartridgeAllowed(item, driveId) {
     if (!item) return false;
-    if (qualificationMedia().some((candidate) => recordId(candidate) === recordId(item))) return true;
+    if (tapeInitializeMedia(driveId).some((candidate) => recordId(candidate) === recordId(item))) return true;
     const active = activeQualificationForDrive(driveId);
     return Boolean(active)
       && String(pick(active, "cartridge_id")) === recordId(item)
@@ -6925,6 +7262,9 @@
     if (health.immediate_mode !== false || health.in_flight !== 0) return "Kernel tape I/O state is not safe for qualification.";
     if (health.medium_loaded !== true || health.ready !== true) return "Load the designated scratch cartridge and wait for the drive to report ready.";
     if (!loadedTapeGeneration(drive)) return "The loaded tape did not report a recognizable LTO generation; TapeScale will not guess its capacity.";
+    if (!["unlabeled", "known"].includes(health.loaded_tape_identity_status)) return "Wait for the worker to identify the loaded tape or confirm that it is blank. Refresh the drive before preparing it.";
+    if (health.loaded_tape_identity_status === "known" && !detectedCartridgeId(drive)) return "The drive has not verified the loaded cartridge ID.";
+    if (detectedCartridgeId(drive) && !tapeInitializeMedia(recordId(drive)).length) return "The loaded tape is protected, reserved or unavailable for preparation. Load an eligible scratch tape.";
     if (activeOperationForDrive(recordId(drive))) return "A tape motion request is already active on this drive.";
     return null;
   }
@@ -6961,6 +7301,19 @@
     }));
   }
 
+  async function refreshTapeInitialization(button) {
+    const token = ++state.backupReadinessModalToken;
+    openModal("Prepare tape", '<div class="source-browser-loading" role="status">Checking the loaded cartridge…</div>');
+    const keys = ["drives", "media", "qualificationRuns"];
+    await Promise.all(keys.map(loadOne));
+    if (token !== state.backupReadinessModalToken || modalLayer.hidden) return false;
+    if (keys.some((key) => state.errors[key])) {
+      openModal("Prepare tape", '<p role="alert">TapeScale could not refresh the drive, inventory and preparation records. Close this window and try again.</p>');
+      return false;
+    }
+    return openTapeInitialization(button);
+  }
+
   function openTapeInitialization(button) {
     if (!systemFeatureEnabled("tape_preparation_enabled", "lab_tape_qualification_enabled")) {
       toast("Tape setup is disabled", "Enable TAPESCALE_TAPE_PREPARATION_ENABLED on both the API and worker first.");
@@ -6968,14 +7321,16 @@
     }
     const requestedDriveId = button && button.dataset.driveId;
     const safeDrives = state.data.drives.filter((drive) => !tapeInitializeDriveBlocker(drive) || activeQualificationForDrive(recordId(drive)));
-    const initialDriveId = requestedDriveId || (safeDrives.length === 1 ? recordId(safeDrives[0]) : "");
-    const requestedMediaId = button && button.dataset.mediaId || (state.route === "tapes" && selectedMedia() ? recordId(selectedMedia()) : "");
+    const initialDriveId = requestedDriveId || (safeDrives.length === 1 ? recordId(safeDrives[0]) : state.data.drives.length === 1 ? recordId(state.data.drives[0]) : "");
+    const requestedMediaId = button && button.dataset.mediaId || "";
     const existingMedia = tapeInitializeMedia(initialDriveId);
     const active = activeQualificationForDrive(initialDriveId);
     const activeMediaId = active && String(pick(active, "cartridge_id") || "");
-    const initialMediaId = existingMedia.some((item) => recordId(item) === activeMediaId) ? activeMediaId : existingMedia.some((item) => String(recordId(item)) === String(requestedMediaId)) ? requestedMediaId : existingMedia.length === 1 ? recordId(existingMedia[0]) : "";
-    const initialMode = existingMedia.length ? "existing" : "new";
     const initialDrive = state.data.drives.find((drive) => recordId(drive) === String(initialDriveId));
+    const detectedId = detectedCartridgeId(initialDrive);
+    const initialMediaId = activeMediaId || detectedId || requestedMediaId;
+    const initialMode = existingMedia.length ? "existing" : "new";
+    const fixedSelection = safeDrives.length === 1 && Boolean(detectedId || activeMediaId);
     const initialMedia = existingMedia.find((item) => recordId(item) === String(initialMediaId));
     const observedGeneration = loadedTapeGeneration(initialDrive);
     const generations = observedGeneration
@@ -6984,19 +7339,19 @@
     const driveControl = safeDrives.length === 1 && initialDrive
       ? '<div class="form-field"><label>Drive reporting loaded and ready</label><div class="static-field"><strong>' + esc(label(pick(initialDrive, "model", "stable_id", "observed_path"))) + '</strong><small>' + esc(label(pick(initialDrive, "observed_path", "stable_id"))) + '</small></div><select id="tape-init-drive" name="drive_id" required hidden>' + tapeInitializeDriveOptions(initialDriveId).join("") + '</select></div>'
       : '<div class="form-field"><label for="tape-init-drive">Drive reporting loaded and ready</label><select class="select" id="tape-init-drive" name="drive_id" required>' + tapeInitializeDriveOptions(initialDriveId).join("") + '</select></div>';
-    const modeControl = existingMedia.length === 1
+    const modeControl = fixedSelection
       ? '<select id="tape-init-media-mode" name="media_mode" hidden><option value="existing" selected>Existing</option></select>'
       : existingMedia.length === 0
         ? '<select id="tape-init-media-mode" name="media_mode" hidden><option value="new" selected>New</option></select>'
         : '<div class="form-field"><label for="tape-init-media-mode">Cartridge record</label><select class="select" id="tape-init-media-mode" name="media_mode"><option value="existing"' + (initialMode === "existing" ? " selected" : "") + '>Use a registered eligible cartridge</option><option value="new"' + (initialMode === "new" ? " selected" : "") + '>Register a new non-WORM cartridge</option></select></div>';
-    const existingControl = existingMedia.length === 1 && initialMedia
+    const existingControl = fixedSelection && initialMedia
       ? '<div class="form-field"><label>Loaded scratch cartridge</label><div class="static-field" data-tape-init-media-fact><strong>' + esc(mediaName(initialMedia)) + '</strong><small>' + esc(label(pick(initialMedia, "media_format", "media_generation"))) + '</small></div><select id="tape-init-cartridge" name="cartridge_id" hidden><option value="' + esc(recordId(initialMedia)) + '" data-label="' + esc(mediaName(initialMedia)) + '" selected>' + esc(mediaName(initialMedia)) + '</option></select></div>'
       : '<div class="form-field"><label for="tape-init-cartridge">Registered scratch cartridge</label><select class="select" id="tape-init-cartridge" name="cartridge_id">' + tapeInitializeMediaOptions(initialMediaId, initialDriveId).join("") + '</select></div>';
     const body = [
       '<form id="tape-initialize-form">',
       '<div class="tape-init-hero"><span aria-hidden="true">!</span><div><small>One destructive action, then automatic identification</small><strong>Prepare the loaded scratch tape</strong><p>TapeScale erases and tests the cartridge, writes a durable internal tape ID, then reads that ID back. The first backup replaces the preparation ID with its permanent archive-volume ID automatically. The final button is the only destructive confirmation.</p></div></div>',
       '<section class="tape-init-section"><div class="tape-init-section-head"><span>1</span><div><strong>Loaded SAS tape drive</strong><small>The exact stable identity is rechecked and automatically reconciled before any tape command.</small></div></div>' + driveControl + '<div class="tape-init-drive-state" id="tape-init-drive-state"></div></section>',
-      '<section class="tape-init-section"><div class="tape-init-section-head"><span>2</span><div><strong>Blank or legacy cartridge record</strong><small>Choose this once because an unprepared tape has no TapeScale ID to read. Future loads are identified automatically from the tape itself.</small></div></div>' + modeControl + '<div id="tape-init-existing">' + existingControl + '</div><div class="tape-init-new" id="tape-init-new" hidden><div class="form-grid"><div class="form-field full"><label for="tape-init-label">New inventory label</label><input class="input input-mono" id="tape-init-label" name="internal_label" maxlength="128" pattern="[-A-Za-z0-9._:]+" placeholder="SCRATCH001"><small>This is the human name. TapeScale also writes a machine-readable ID to the tape.</small></div><div class="form-field"><label for="tape-init-barcode">Barcode</label><input class="input input-mono" id="tape-init-barcode" name="barcode" maxlength="128" placeholder="Optional"></div><div class="form-field"><label for="tape-init-generation">Media generation</label><select class="select" id="tape-init-generation" name="media_generation">' + generations.join("") + '</select></div></div><div class="tape-init-nonworm"><span aria-hidden="true">✓</span><div><strong>Non-WORM only</strong><small>This workflow always registers the new cartridge with WORM disabled.</small></div></div></div></section>',
+      '<section class="tape-init-section"><div class="tape-init-section-head"><span>2</span><div><strong>Scratch cartridge</strong><small>Choose this once because an unprepared tape has no TapeScale ID to read. Future loads are identified automatically from the tape itself.</small></div></div>' + modeControl + '<div id="tape-init-existing">' + existingControl + '</div><div class="tape-init-new" id="tape-init-new" hidden><div class="form-grid"><div class="form-field full"><label for="tape-init-label">New inventory label</label><input class="input input-mono" id="tape-init-label" name="internal_label" maxlength="128" pattern="[-A-Za-z0-9._:]+" placeholder="SCRATCH001"><small>This is the human name. TapeScale also writes a machine-readable ID to the tape.</small></div><div class="form-field"><label for="tape-init-barcode">Barcode</label><input class="input input-mono" id="tape-init-barcode" name="barcode" maxlength="128" placeholder="Optional"></div><div class="form-field"><label for="tape-init-generation">Media generation</label><select class="select" id="tape-init-generation" name="media_generation">' + generations.join("") + '</select></div></div><div class="tape-init-nonworm"><span aria-hidden="true">✓</span><div><strong>Non-WORM only</strong><small>This workflow always registers the new cartridge with WORM disabled.</small></div></div></div></section>',
       '<section class="tape-init-section destructive"><div class="tape-init-section-head"><span>!</span><div><strong>The selected tape will be erased, identified, and tested</strong><small>Every existing byte on it will be lost. TapeScale writes its ID, reads it back, exercises tape motion and data I/O, and finishes at beginning of tape.</small></div></div></section>',
       '<div class="tape-init-progress" id="tape-init-progress" role="status" aria-live="polite" hidden></div>',
       '<p class="notice danger" id="tape-init-error" hidden></p>',
@@ -7035,10 +7390,9 @@
     const driveId = String(form.elements.drive_id.value || "");
     if (form.dataset.driveId !== undefined && form.dataset.driveId !== driveId) {
       const active = activeQualificationForDrive(driveId);
-      const choices = tapeInitializeMedia(driveId);
-      const preferred = active ? String(pick(active, "cartridge_id") || "") : choices.length === 1 ? recordId(choices[0]) : "";
+      const preferred = active ? String(pick(active, "cartridge_id") || "") : detectedCartridgeId(state.data.drives.find((item) => recordId(item) === driveId));
       existingSelect.innerHTML = tapeInitializeMediaOptions(preferred, driveId).join("");
-      if (active) {
+      if (preferred) {
         form.elements.media_mode.value = "existing";
         mode = "existing";
       }
@@ -7053,6 +7407,8 @@
     form.elements.internal_label.required = mode === "new";
     form.elements.media_generation.required = mode === "new";
     const drive = state.data.drives.find((item) => recordId(item) === driveId);
+    const newChoice = form.elements.media_mode.querySelector('option[value="new"]');
+    if (newChoice) newChoice.disabled = Boolean(detectedCartridgeId(drive));
     const observedGeneration = loadedTapeGeneration(drive);
     if (mode === "new" && form.elements.media_generation) {
       form.elements.media_generation.innerHTML = observedGeneration
@@ -7068,7 +7424,7 @@
       driveState.innerHTML = drive ? '<span aria-hidden="true">' + (blocker && !active ? "!" : active ? "▶" : "✓") + '</span><div><strong>' + esc(blocker && !active ? blocker : active ? "An exact qualification may already be active" : "Drive is loaded and motion-safe") + '</strong><small>' + esc(label(stableId)) + " · " + esc(label(pick(drive, "observed_path"))) + "</small></div>" : '<span aria-hidden="true">·</span><div><strong>Select a loaded drive</strong><small>No hardware is bound yet.</small></div>';
     }
     const labelText = tapeInitializeLabel(form);
-    const selectedRecord = state.data.media.find((item) => recordId(item) === String(existingSelect.value || ""));
+    const selectedRecord = mode === "existing" && state.data.media.find((item) => recordId(item) === String(existingSelect.value || ""));
     const staticMedia = form.querySelector("[data-tape-init-media-fact]");
     if (staticMedia && selectedRecord) {
       const recordedGeneration = Number(pick(selectedRecord, "media_generation", "generation"));
@@ -7079,8 +7435,13 @@
     }
     const submit = form.querySelector('[type="submit"]');
     if (submit) {
-      submit.disabled = Boolean(blocker && !active) || !labelText;
-      submit.textContent = labelText ? "Erase " + labelText + " and prepare" : "Choose or label a tape";
+      const existingRun = selectedRecord && exactQualificationRun(driveId, recordId(selectedRecord), labelText);
+      form.querySelector(".tape-init-section.destructive").hidden = Boolean(existingRun);
+      submit.classList.toggle("button-danger", !existingRun);
+      submit.classList.toggle("button-primary", Boolean(existingRun));
+      submit.disabled = Boolean(blocker && !active) || !labelText || Boolean(active && !existingRun);
+      submit.textContent = existingRun ? "View preparation for " + labelText : labelText ? "Erase " + labelText + " and prepare" : "Choose or label a tape";
+      form.dataset.viewOnly = existingRun ? "true" : "false";
     }
   }
 
@@ -7105,6 +7466,10 @@
     const driveId = String(form.elements.drive_id.value || "");
     let drive = state.data.drives.find((item) => recordId(item) === driveId);
     const expectedStableId = String(pick(drive, "stable_id") || "");
+    const expectedGeneration = loadedTapeGeneration(drive);
+    const expectedLoadedId = detectedCartridgeId(drive);
+    const expectedVolume = pick(drive && drive.health, "loaded_tape_volume_name");
+    const viewOnly = form.dataset.viewOnly === "true";
     const labelText = tapeInitializeLabel(form);
     const expectedConfirmation = "DESTROY " + labelText + " WITH TAPESCALE NATIVE TEST";
     const initialBlocker = tapeInitializeDriveBlocker(drive);
@@ -7190,6 +7555,15 @@
 
       setTapeInitializeProgress(form, "Checking for an existing exact run", "Response-loss recovery prevents a second destructive qualification from being queued.");
       await Promise.all([loadOne("qualificationRuns"), loadOne("drives"), loadOne("media")]);
+      if (!form.isConnected) return;
+      if (state.errors.drives || state.errors.media || state.errors.qualificationRuns) {
+        throw new Error("Could not verify current drive and cartridge records. Refresh before preparing this tape.");
+      }
+      drive = state.data.drives.find((item) => recordId(item) === driveId);
+      cartridge = state.data.media.find((item) => recordId(item) === recordId(cartridge));
+      if (!drive || !cartridge || String(mediaName(cartridge)) !== labelText || String(pick(drive, "stable_id")) !== expectedStableId) {
+        throw new Error("The drive or inventory record changed. Close this form and verify the loaded tape.");
+      }
       let run = resumeRunId ? state.data.qualificationRuns.find((item) => recordId(item) === resumeRunId) : exactQualificationRun(driveId, recordId(cartridge), labelText);
       if (resumeRunId && !run) {
         try {
@@ -7203,6 +7577,11 @@
       if (!run && otherActive) throw new Error("This drive already has a different destructive qualification in progress.");
       if (run) clearTapeInitializeIdempotency(form, driveId, recordId(cartridge));
       if (!run) {
+        if (viewOnly || tapeInitializeDriveBlocker(drive) || drive.reconciled !== true || !tapeInitializeCartridgeAllowed(cartridge, driveId)
+          || loadedTapeGeneration(drive) !== expectedGeneration || detectedCartridgeId(drive) !== expectedLoadedId
+          || pick(drive.health, "loaded_tape_volume_name") !== expectedVolume || tapeInitializeLabel(form) !== labelText) {
+          throw new Error("The loaded tape or its eligibility changed. Close this window and check the drive again. No erase was requested.");
+        }
         const stableId = String(pick(drive, "stable_id"));
         const idempotencyKey = tapeInitializeIdempotencyKey(form, driveId, stableId, recordId(cartridge), labelText);
         setTapeInitializeProgress(form, "Writing and verifying the tape ID", "The worker will erase, test, identify, read back, and rewind the tape before it becomes backup-ready.");
@@ -7233,6 +7612,12 @@
       }
       if (!run) throw new Error("The durable qualification response did not include a run.");
       rememberQualificationRun(run);
+      if (String(run.state) === "passed" && !recoveryQualificationMatches(run, drive, cartridge)) {
+        throw new Error("This preparation result belongs to an earlier tape state. Close this window and refresh the drive before continuing.");
+      }
+      if (state.pendingBackupSetup) {
+        Object.assign(state.pendingBackupSetup, { driveId, cartridgeId: recordId(cartridge), runIdForPreparation: recordId(run), retries: 0 });
+      }
       closeModal(true);
       state.settingsTab = "qualification";
       if (location.hash !== "#settings") location.hash = "#settings";
@@ -7249,8 +7634,8 @@
       errorBox.hidden = false;
       const progress = form.querySelector("#tape-init-progress");
       if (progress) progress.hidden = true;
-      submit.disabled = false;
-      submit.textContent = labelText ? "Erase " + labelText + " and prepare" : "Erase and prepare tape";
+      submit.disabled = viewOnly;
+      submit.textContent = viewOnly ? "Refresh required" : "Erase " + labelText + " and prepare";
     }
   }
 
@@ -7296,13 +7681,22 @@
   function scheduleQualificationPoll() {
     if (state.qualificationPollTimer) window.clearTimeout(state.qualificationPollTimer);
     const active = state.data.qualificationRuns.some((run) => ["queued", "running"].includes(String(pick(run, "state"))));
-    if (!active) {
+    const pending = state.pendingBackupSetup;
+    const waitingForProbe = pending && pending.runIdForPreparation && pending.retries < 20;
+    if (!active && !waitingForProbe) {
       state.qualificationPollTimer = null;
       return;
     }
     state.qualificationPollTimer = window.setTimeout(async () => {
       await Promise.all([loadOne("qualificationRuns"), loadOne("drives"), loadOne("media")]);
-      if (await resumePendingBackupSetupIfReady()) return;
+      if (waitingForProbe && state.pendingBackupSetup === pending) {
+        const run = state.data.qualificationRuns.find((item) => recordId(item) === pending.runIdForPreparation);
+        if (!run || !["queued", "running"].includes(run.state)) {
+          pending.retries += 1;
+          if (run && run.state === "passed" && await resumePendingBackupSetupIfReady()) return;
+          if ((run && run.state !== "passed") || pending.retries >= 20) state.pendingBackupSetup = null;
+        }
+      }
       updateChrome();
       render();
       scheduleQualificationPoll();
@@ -7402,14 +7796,16 @@
     if (action === "open-nav") shell.classList.add("nav-open");
     if (action === "close-nav") shell.classList.remove("nav-open");
     if (action === "refresh") refreshCurrentRoute();
-    if (action === "create-backup-profile") openBackupProfile();
+    if (action === "create-backup-profile") openBackupProfile(target.dataset.profileId);
     if (action === "open-source-browser") openSourceBrowser(target.dataset.browserTarget || "backup");
     if (action === "close-source-browser") closeSourceBrowser();
     if (action === "source-browser-navigate") loadSourceBrowser(target.dataset.path || "", true);
+    if (action === "use-snapshot") loadSourceBrowser(target.dataset.path, false, true);
     if (action === "select-source-directory") selectSourceDirectory();
     if (action === "choose-backup-snapshot") {
+      const run = state.data.backupRuns.find((item) => recordId(item) === target.dataset.runId);
       closeModal();
-      openBackupProfile();
+      openBackupProfile(target.dataset.profileId || pick(run, "profile_id", "backup_profile_id"));
     }
     if (action === "start-backup") openStartBackup(target.dataset.profileId);
     if (action === "select-backup-run") selectBackupRun(target.dataset.id);
@@ -7418,9 +7814,10 @@
     if (action === "prepare-backup-tape") prepareBackupTape(target);
     if (action === "refresh-backup-readiness") refreshBackupReadiness(target);
     if (action === "cancel-backup-run") openCancelBackupRun(target.dataset.id);
+    if (action === "release-spool") releaseSpool(target);
     if (action === "delete-backup-run") openDeleteBackupRun(target.dataset.id);
     if (action === "add-media") openAddMedia();
-    if (action === "initialize-tape") openTapeInitialization(target);
+    if (action === "initialize-tape") refreshTapeInitialization(target);
     if (action === "create-media-pool") openMediaPoolForm();
     if (action === "select-media") selectMedia(target.dataset.id);
     if (action === "retry-media-detail") loadMediaDetail(target.dataset.id, true);
@@ -7447,7 +7844,8 @@
     if (action === "recovery-files-navigate") loadRecoveryPointFiles(target.dataset.id, target.dataset.path || "", true);
     if (action === "toggle-recovery-restore-path") toggleRecoveryRestorePath(target.dataset.id, target.dataset.path);
     if (action === "clear-recovery-restore-selection") clearRecoveryRestoreSelection(target.dataset.id);
-    if (action === "plan-selected-restore") openRestorePlan(target.dataset.id, recoveryRestoreSelectionContract(target.dataset.id));
+    if (action === "plan-selected-restore" && recoveryRestoreSelection(target.dataset.id).length) openRestorePlan(target.dataset.id, recoveryRestoreSelectionContract(target.dataset.id));
+    if (action === "cancel-native-restore") cancelNativeRestore(target);
     if (action === "download-recovery-evidence") downloadRecoveryEvidence(target);
     if (action === "open-restore-plan") openRestorePlan(target.dataset.id, { kind: "complete_point", paths: [] });
     if (action === "revise-restore-plan") openRestorePlan(target.dataset.id, state.restorePlanDrafts[target.dataset.id] && state.restorePlanDrafts[target.dataset.id].selection || { kind: "complete_point", paths: [] });

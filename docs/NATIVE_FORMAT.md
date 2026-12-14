@@ -2,7 +2,7 @@
 
 Status: **alpha; software write, readback, and clean-host recovery paths are implemented, but physical qualification is pending**
 
-TapeScale `0.2.0-alpha.11` writes `tapescale-native-v2`. Native v2 replaces Native v1's complete-archive disk stage with independently finalized DAR packs in a bounded rolling spool. New writes are v2. The recovery utility keeps explicit v1 read compatibility; neither native format is compatible with the earlier Bacula experiments.
+TapeScale `0.2.0-alpha.12` writes `tapescale-native-v2`. Native v2 replaces Native v1's complete-archive disk stage with independently finalized DAR packs in a bounded rolling spool. New writes are v2. The recovery utility keeps explicit v1 read compatibility; neither native format is compatible with the earlier Bacula experiments.
 
 The implementation constants are normative during alpha. DAR 2.8.6 is an archive codec only; TapeScale owns cartridge identity, tape layout, spanning, verification, and archive-set completion.
 
@@ -40,6 +40,8 @@ The worker inventories the immutable source, groups hard links, and assigns hard
 Low-water controls refill hysteresis, not merely telemetry. When validated ready bytes fall below low-water, the writer stays at the clean filemark after the current pack until the queue reaches the ready target or the producer finishes. It never pauses halfway through a DAR slice or native record.
 
 The spool therefore does **not** need to hold the whole archive. A 1 TiB spool supports the shipped 512 GiB high-water plus 8 GiB reserve policy, subject to filesystem overhead and other use. It must remain a dedicated writable POSIX-compatible filesystem outside the source, restore, and evidence trees.
+
+When free space after the reserve falls below the configured high-water mark, the worker caps the ready target at a quarter of the available window. The largest permitted pack must fit alongside the ready target. Below 4 GiB of working space, preflight blocks inventory.
 
 ### Allocation limit
 
@@ -96,6 +98,6 @@ Native v1 media remains readable through its v1 decoder. Upgrading the applicati
 
 ## Alpha boundaries
 
-Physical qualification is still pending. This release has no in-console restore or selected-file extraction, encryption, changer automation, incrementals, automatic snapshot lifecycle, or native ZFS-send format. It targets attended Full backups on one standalone SAS drive with manual tape changes.
+Physical qualification is still pending. This release has no encryption, changer automation, incrementals, automatic snapshot lifecycle, or native ZFS-send format. It targets attended Full backups on one standalone SAS drive with manual tape changes.
 
 The single-file/hard-link allocation limit is a real format constraint, not a UI limit. ACLs, xattrs, sparse files, unusual names, all compression modes, all LTO generations, wrong-media handling, controlled interruptions, refill behavior, and multi-tape clean-host recovery still require recorded physical qualification before production use.

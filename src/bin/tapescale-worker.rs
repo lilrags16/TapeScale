@@ -19,7 +19,7 @@ use tapescale::{
         simulator::SimulatorEngine,
         QualificationStatus, TapeEngine,
     },
-    native_tape::{NativeTapeConfig, NativeTapeOutcomeKind},
+    native_tape::{NativeTapeConfig, NativeTapeIdentityOutcome, NativeTapeOutcomeKind},
     restore_rehearsal, store,
     tool_runner::ToolError,
 };
@@ -173,6 +173,9 @@ async fn main() -> Result<()> {
         Some(pool) => Some(store::acquire_worker_singleton(pool).await?),
         None => None,
     };
+    if let Some(pool) = pool.as_ref() {
+        tapescale::native_restore::recover_abandoned(pool).await?;
+    }
     if sas_config.is_enabled() {
         info!(
             configured_devices = sas_config.devices.len(),
@@ -265,8 +268,8 @@ async fn reconcile_once(
     reconcile_sas_devices(pool, sas_config, native_tape_config, cancellation).await?;
 
     if let Some(pool) = pool {
-        // Restore requests outrank queued writes at this safe, between-job boundary. A running
-        // Bacula operation is never preempted mid-stream.
+        // All physical operations run serially on the singleton worker.
+        tapescale::native_restore::process(pool, sas_config, config, cancellation).await?;
         restore_rehearsal::process_restore_rehearsal_runs(
             pool,
             sas_config,
@@ -361,14 +364,28 @@ async fn reconcile_sas_devices(
     Ok(())
 }
 
-fn loaded_tape_identity_probe_due(drive: &store::DriveRecord) -> bool {
-    const REFRESH_SECONDS: i64 = 30;
-    drive.health["loaded_tape_identity_observed_at"]
+fn loaded_tape_identity_probe_due(health: &Value, restore_since: Option<DateTime<Utc>>) -> bool {
+    // Reading file zero requires two rewinds. A confirmed identity on an
+    // uninterrupted idle load should not keep the drive moving every 30s.
+    // An observed unload, density change, write or long discovery gap clears
+    // the saved identity immediately. Destructive operations re-read it.
+    let refresh = if restore_since.is_none()
+        && health["loaded_tape_identity_verified"] == true
+        && health["loaded_tape_identity_status"] == "known"
+    {
+        chrono::TimeDelta::minutes(10)
+    } else {
+        chrono::TimeDelta::seconds(30)
+    };
+    health["loaded_tape_identity_observed_at"]
         .as_str()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .is_none_or(|observed_at| {
-            observed_at.with_timezone(&Utc)
-                < Utc::now() - chrono::TimeDelta::seconds(REFRESH_SECONDS)
+            let observed_at = observed_at.with_timezone(&Utc);
+            let age = Utc::now() - observed_at;
+            restore_since.is_some_and(|since| observed_at < since)
+                || age < chrono::TimeDelta::zero()
+                || age >= refresh
         })
 }
 
@@ -385,6 +402,11 @@ async fn probe_idle_loaded_tape_identities(
         return Ok(());
     }
     let drives = store::list_drives(pool).await?;
+    let restore_waiting = sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
+        "SELECT drive_id, updated_at FROM native_restores WHERE state = 'waiting_for_media'",
+    )
+    .fetch_all(pool)
+    .await?;
     for result in observations {
         let SasProbeResult::Observed(observation) = result else {
             continue;
@@ -405,8 +427,11 @@ async fn probe_idle_loaded_tape_identities(
             }) else {
                 continue;
             };
+            let restore_since = restore_waiting
+                .iter()
+                .find_map(|(id, at)| (*id == drive.id).then_some(*at));
             if drive.health["motion_position_uncertain"].as_bool() == Some(true)
-                || !loaded_tape_identity_probe_due(drive)
+                || !loaded_tape_identity_probe_due(&drive.health, restore_since)
             {
                 continue;
             }
@@ -592,11 +617,60 @@ async fn execute_claimed_qualification_run(
         .await?;
         return Ok(());
     }
+    // Never erase a cartridge on the strength of a cached drive report.
+    // A swap may have happened after the operator confirmed preparation.
+    let identity = native_tape_config
+        .probe_identity(Path::new(&claim.run.expected_path), cancellation)
+        .await;
+    let refreshed = discover_sas_drives(config).await;
+    persist_sas_results(Some(pool), &refreshed).await?;
+    let after_probe = matching_observation(
+        &refreshed,
+        &claim.run.expected_path,
+        &claim.run.expected_stable_id,
+    );
+    let probe_ready = after_probe.is_some_and(|observed| {
+        qualification_observation_blocker(observed, &claim.run).is_none()
+            && observed.at_bot == Some(true)
+            && observed.position_lost != Some(true)
+    });
+    let resolution = if let Some(observed) = after_probe {
+        store::record_loaded_tape_identity(
+            pool,
+            claim.run.drive_id,
+            &claim.run.expected_stable_id,
+            &claim.run.expected_path,
+            identity.volume_name.as_deref(),
+            probe_ready
+                && identity.kind == NativeTapeOutcomeKind::Passed
+                && !identity.position_uncertain,
+            identity.evidence["detail"].as_str(),
+            observed.observed_at,
+        )
+        .await?
+    } else {
+        store::LoadedTapeIdentityResolution::ProbeFailed
+    };
+    if let Some(reason) = qualification_identity_blocker(&claim.run, &identity, &resolution) {
+        finish_qualification(
+            pool,
+            claim,
+            store::QualificationTerminalState::Blocked,
+            json!({
+                "detail": reason,
+                "position_uncertain": !probe_ready || identity.position_uncertain,
+                "command_dispatched": false,
+                "identity_probe": identity.evidence,
+            }),
+        )
+        .await?;
+        return Ok(());
+    }
     if !store::renew_qualification_run_lease(pool, claim).await? {
         store::recover_expired_qualification_runs(pool).await?;
         warn!(
             qualification_run_id = %claim.run.id,
-            "qualification lease expired before native tape dispatch; no command was executed"
+            "qualification lease expired after identification and before destructive tape dispatch"
         );
         return Ok(());
     }
@@ -707,6 +781,27 @@ async fn execute_claimed_qualification_run(
                 Ok(output) => {
                     match verified_qualification_postcondition(after_observation, &claim.run) {
                         Ok(after_health) => {
+                            if terminal == store::QualificationTerminalState::Passed {
+                                let observed = after_observation.expect("verified postcondition");
+                                let resolution = store::record_loaded_tape_identity(
+                                    pool,
+                                    claim.run.drive_id,
+                                    &claim.run.expected_stable_id,
+                                    &claim.run.expected_path,
+                                    Some(&expected_identity),
+                                    true,
+                                    Some("The new preparation ID was read back successfully."),
+                                    observed.observed_at,
+                                )
+                                .await?;
+                                if !matches!(resolution, store::LoadedTapeIdentityResolution::Known(id)
+                                    if id.cartridge_id == claim.run.cartridge_id)
+                                {
+                                    terminal = store::QualificationTerminalState::Failed;
+                                    insert_result_field(&mut result, "kind", json!("failed"));
+                                    insert_result_field(&mut result, "detail", json!("The new preparation ID could not be bound to the loaded cartridge."));
+                                }
+                            }
                             insert_result_field(
                                 &mut result,
                                 "cleanup",
@@ -887,6 +982,37 @@ fn bound_qualification_result(result: Value) -> (Value, bool) {
     )
 }
 
+fn qualification_identity_blocker(
+    run: &store::QualificationRunRecord,
+    probe: &NativeTapeIdentityOutcome,
+    resolution: &store::LoadedTapeIdentityResolution,
+) -> Option<&'static str> {
+    if probe.kind != NativeTapeOutcomeKind::Passed || probe.position_uncertain {
+        return Some("Tape identification failed before preparation. No data was written.");
+    }
+    if probe.evidence["record_bytes"]
+        .as_u64()
+        .is_some_and(|n| n > 0)
+    {
+        return Some("The tape contains an unrecognized header. Use a known blank scratch tape.");
+    }
+    if run.result["expected_loaded_tape_volume_name"]
+        .as_str()
+        .is_some_and(|expected| probe.volume_name.as_deref() != Some(expected))
+    {
+        return Some("The tape ID changed after preparation was requested. No data was written.");
+    }
+    match resolution {
+        store::LoadedTapeIdentityResolution::Known(identity)
+            if identity.cartridge_id == run.cartridge_id
+                && probe.cartridge_id == Some(run.cartridge_id) => None,
+        // Attended first preparation of an explicitly selected scratch tape.
+        store::LoadedTapeIdentityResolution::Unlabeled
+            if probe.volume_name.is_none() && probe.cartridge_id.is_none() => None,
+        _ => Some("The drive did not confirm the selected scratch tape. Check the loaded cartridge before retrying."),
+    }
+}
+
 fn qualification_observation_blocker(
     observation: &tapescale::device::SasDriveObservation,
     run: &store::QualificationRunRecord,
@@ -913,6 +1039,11 @@ fn qualification_observation_blocker(
     }
     if observation.medium_loaded != Some(true) || observation.ready != Some(true) {
         return Some("no ready cartridge is loaded");
+    }
+    if observation.loaded_media_generation.is_none()
+        || observation.loaded_media_generation != run.expected_media_generation
+    {
+        return Some("the loaded LTO generation is unknown or differs from the selected cartridge");
     }
     None
 }
@@ -1523,6 +1654,62 @@ mod tests {
         assert!(observation_motion_blocker(&observed, &expected).is_none());
         observed.position_lost = Some(true);
         assert!(observation_motion_blocker(&observed, &expected).is_none());
+    }
+
+    #[test]
+    fn idle_probe_reuses_a_known_tape_until_expiration_or_restore_handoff() {
+        let now = Utc::now();
+        let observed = now - chrono::TimeDelta::minutes(1);
+        let mut health = json!({
+            "loaded_tape_identity_verified": true,
+            "loaded_tape_identity_status": "known",
+            "loaded_tape_identity_observed_at": observed
+        });
+        assert!(!loaded_tape_identity_probe_due(&health, None));
+        assert!(loaded_tape_identity_probe_due(&health, Some(now)));
+        health["loaded_tape_identity_observed_at"] = json!(now);
+        assert!(!loaded_tape_identity_probe_due(&health, Some(observed)));
+        health["loaded_tape_identity_observed_at"] = json!(now - chrono::TimeDelta::minutes(11));
+        assert!(loaded_tape_identity_probe_due(&health, None));
+        assert!(loaded_tape_identity_probe_due(&json!({}), None));
+    }
+
+    #[test]
+    fn preparation_accepts_blank_scratch_but_rejects_swaps_and_identity_failures() {
+        use store::LoadedTapeIdentityResolution::{Known, ProbeFailed, Unlabeled};
+        let mut run = qualification_run();
+        let mut probe = NativeTapeIdentityOutcome {
+            kind: NativeTapeOutcomeKind::Passed,
+            position_uncertain: false,
+            volume_name: None,
+            cartridge_id: None,
+            archive_id: None,
+            volume_ordinal: None,
+            evidence: json!({}),
+        };
+        assert!(qualification_identity_blocker(&run, &probe, &Unlabeled).is_none());
+        probe.evidence = json!({"record_bytes": 4096, "recognized":false});
+        assert!(qualification_identity_blocker(&run, &probe, &Unlabeled).is_some());
+        probe.evidence = json!({});
+        assert!(qualification_identity_blocker(&run, &probe, &ProbeFailed).is_some());
+        let volume_name = tapescale::native_tape::preparation_volume_identity(run.cartridge_id);
+        run.result = json!({"expected_loaded_tape_volume_name": volume_name});
+        assert!(qualification_identity_blocker(&run, &probe, &Unlabeled).is_some());
+        probe.volume_name = Some(volume_name.clone());
+        probe.cartridge_id = Some(run.cartridge_id);
+        let known = Known(store::LoadedTapeIdentityMatch {
+            cartridge_id: run.cartridge_id,
+            cartridge_label: run.expected_cartridge_label.clone(),
+            volume_name,
+        });
+        assert!(qualification_identity_blocker(&run, &probe, &known).is_none());
+        probe.cartridge_id = Some(Uuid::now_v7());
+        assert!(qualification_identity_blocker(&run, &probe, &known).is_some());
+        let mut observed = observation();
+        observed.loaded_media_generation = Some(8);
+        assert!(qualification_observation_blocker(&observed, &run).is_some());
+        observed.loaded_media_generation = None;
+        assert!(qualification_observation_blocker(&observed, &run).is_some());
     }
 
     #[test]

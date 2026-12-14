@@ -1,6 +1,6 @@
 # TrueNAS custom-app deployment
 
-TapeScale `0.2.0-alpha.11` is an attended evaluation build for TrueNAS SCALE on x86-64. It is not production-qualified. The repository-root [`compose.truenas.yaml`](../compose.truenas.yaml) is the complete pasteable custom-app definition.
+TapeScale `0.2.0-alpha.12` is an attended evaluation build for TrueNAS SCALE on x86-64. It is not production-qualified. The repository-root [`compose.truenas.yaml`](../compose.truenas.yaml) is the complete pasteable custom-app definition.
 
 The active data path is TapeScale Native v2 with DAR 2.8.6. Native v1 remains readable; the runtime does not install or start Bacula.
 
@@ -24,7 +24,7 @@ Create:
 
 Use the Generic/POSIX ACL preset. Do not share either dataset over SMB or NFS. The worker runs as container root with a narrow capability set and must be able to create, write, rename, and `fsync` files in both locations.
 
-The spool does not need to hold the complete archive. It must hold the configured high-water window plus reserve; a dedicated 1 TiB filesystem supports the release 512 GiB high-water, 128 GiB ready, 32 GiB low-water, and 8 GiB reserve policy when sufficient free space remains. On a single HDD, TapeScale alternates pack production and tape drain at safe filemarks to avoid competing seeks. NVMe/SSD provides more headroom but is not required by the default batch policy. Do not place the spool beneath the source, restore, or evidence tree.
+The spool does not need to hold the complete archive. With default settings a small archive needs at least 12 GiB free. The worker scales down the batch size and pack maximum when free space is limited. A dedicated 1 TiB filesystem supports the release 512 GiB high-water, 128 GiB ready, 32 GiB low-water, and 8 GiB reserve policy when sufficient free space remains. On a single HDD, TapeScale alternates pack production and tape drain at safe filemarks to avoid competing seeks. NVMe/SSD provides more headroom but is not required by the default batch policy. Do not place the spool beneath the source, restore, or evidence tree.
 
 The Compose bind mounts use `create_host_path: false`; installation fails instead of silently creating ordinary directories when a dataset is absent.
 
@@ -125,7 +125,7 @@ For backup:
 2. save a profile with automatic Zstd, Zstd, LZ4, GZIP, or no compression;
 3. create a request and review server-calculated media readiness;
 4. start the destructive action;
-5. watch the 128 GiB ready batch build, then stream sequentially from spool to tape;
+5. watch the ready batch build, then stream sequentially from spool to tape;
 6. supply requested prepared continuation cartridges;
 7. wait for immediate full readback of every volume.
 
@@ -141,21 +141,21 @@ Packing delays indicate source traversal, CPU/compression, or spool I/O. Tape wr
 
 The release image includes `tapescale-recovery`. A clean-host operator can capture native volumes and restore a complete DAR archive without PostgreSQL. The worker container itself should not be repurposed as an interactive recovery shell during an active deployment; use a separate isolated host/container with the exact device and dedicated capture/destination mounts.
 
-See [RECOVERY.md](RECOVERY.md) for commands and evidence requirements. In-console native restore remains pending.
+See [RECOVERY.md](RECOVERY.md) for commands and evidence requirements. For a verified Native v2 backup, use **Restore** and choose the entire backup or selected files. Provide every tape when prompted.
 
 ## Update the TrueNAS app
 
 1. Wait for all runs and physical tape I/O to finish.
-2. Confirm no drive or cartridge has an uncertain write state.
+2. Set aside any cartridge with an uncertain write state. Leave it unmodified.
 3. Back up PostgreSQL and the recovery evidence volume.
-4. Redeploy the installed custom app to build the newest `main` commit.
-5. If `compose.truenas.yaml` itself changed, replace the installed YAML with the newest file and reapply only the `x-tapescale-host-settings` values.
+4. Edit the existing custom app, paste the current [single Compose file](../compose.truenas.yaml) and restore the four values under `x-tapescale-host-settings`. Preserve the app name and named volumes.
+5. Redeploy to build the newest `main` commit. The worker also recognizes the unmodified alpha.10 spool settings on older installations.
 6. Retain the resulting image digest and inspect migrations/logs.
 7. Re-run preflight and a disposable scratch-media exercise before trusting the new build.
 
 Never point an older application image at a database that has already migrated and call that rollback. Restore a consistent database backup with the matching release instead.
 
-An interrupted partial Native v2 member is not resumed in place by alpha.11. TapeScale quarantines touched media, and retry creates and restages a new archive set. Do not delete a retained failed spool until its diagnostic evidence has been reviewed.
+An interrupted partial Native v2 member is not resumed in place by alpha.12. TapeScale quarantines touched media, and retry creates and restages a new archive set. Do not delete a retained failed spool until its diagnostic evidence has been reviewed.
 
 ## Security warning
 

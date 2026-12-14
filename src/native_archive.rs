@@ -29,7 +29,9 @@ pub const DAR_CODEC_VERSION: &str = "2.8.6";
 pub const TAPE_RECORD_BYTES: usize = 256 * 1024;
 const MIN_SLICE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SLICE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
-pub const MIN_NATIVE_PACK_TARGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+// The operator's normal target is at least 64 GiB. A small spool may
+// temporarily lower it without changing the on-tape format.
+pub const MIN_NATIVE_PACK_TARGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_NATIVE_PACK_TARGET_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 pub const DEFAULT_NATIVE_PACK_MAX_BYTES: u64 = 384 * 1024 * 1024 * 1024;
 pub const MAX_NATIVE_PACK_TARGET_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
@@ -1215,11 +1217,25 @@ pub fn write_tape_path(
 
 fn write_tape_reader(
     device: &Path,
-    mut reader: impl Read,
+    reader: impl Read,
     progress: &AtomicU64,
 ) -> Result<u64, NativeArchiveError> {
     validate_non_rewinding_device_path(device)?;
-    let mut tape = OpenOptions::new().write(true).open(device)?;
+    let tape = OpenOptions::new().write(true).open(device)?;
+    // Linux st may report a delayed error only when close writes the filemark.
+    // Consume the descriptor exactly once, including on EINTR. A failed close
+    // must never advance the pack ledger or allow the spool to be reclaimed.
+    write_records_and_close(tape, reader, progress, |file| {
+        nix::unistd::close(file).map_err(io::Error::from)
+    })
+}
+
+fn write_records_and_close<W: Write>(
+    mut tape: W,
+    mut reader: impl Read,
+    progress: &AtomicU64,
+    close: impl FnOnce(W) -> io::Result<()>,
+) -> Result<u64, NativeArchiveError> {
     let mut buffer = vec![0_u8; TAPE_RECORD_BYTES];
     let mut total = 0_u64;
     loop {
@@ -1245,7 +1261,7 @@ fn write_tape_reader(
         ));
     }
     tape.flush()?;
-    drop(tape); // Closing /dev/nstN commits this tape file and its filemark.
+    close(tape)?;
     Ok(total)
 }
 
@@ -1254,7 +1270,10 @@ pub fn open_tape_reader(device: &Path) -> Result<File, NativeArchiveError> {
     Ok(OpenOptions::new().read(true).open(device)?)
 }
 
-pub fn read_tape_file(tape: &mut File, maximum_bytes: u64) -> Result<Vec<u8>, NativeArchiveError> {
+pub fn read_tape_file(
+    tape: &mut impl Read,
+    maximum_bytes: u64,
+) -> Result<Vec<u8>, NativeArchiveError> {
     read_tape_file_inner(tape, maximum_bytes, None)
 }
 
@@ -1267,7 +1286,7 @@ pub fn read_tape_file_with_progress(
 }
 
 fn read_tape_file_inner(
-    tape: &mut File,
+    tape: &mut impl Read,
     maximum_bytes: u64,
     progress: Option<&AtomicU64>,
 ) -> Result<Vec<u8>, NativeArchiveError> {
@@ -1529,6 +1548,18 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn filemark_error_after_last_byte_fails_the_tape_file() {
+        let progress = AtomicU64::new(0);
+        let payload = vec![5; TAPE_RECORD_BYTES + 13];
+        let result = write_records_and_close(Vec::new(), payload.as_slice(), &progress, |data| {
+            assert_eq!(data, payload);
+            Err(io::Error::from_raw_os_error(28))
+        });
+        assert_eq!(progress.load(Ordering::Acquire), payload.len() as u64);
+        assert!(matches!(result, Err(NativeArchiveError::Io(e)) if e.raw_os_error() == Some(28)));
+    }
 
     struct CancellingReader<'a> {
         cancellation: &'a AtomicBool,

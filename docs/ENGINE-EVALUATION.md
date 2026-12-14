@@ -1,6 +1,6 @@
 # Tape engine decision record
 
-Decision status: **TapeScale Native v2 selected for the `0.2.0-alpha.11` architecture; physical production qualification remains open**.
+Decision status: **TapeScale Native v2 selected for the `0.2.0-alpha.12` architecture; physical production qualification remains open**.
 
 ## Decision
 
@@ -56,7 +56,7 @@ The current status for each acceptance case is maintained in [QUALIFICATION.md](
 
 ## Alpha limits
 
-Native v2 currently targets attended Full backups to one standalone SAS tape drive. It is unencrypted. It does not yet provide incrementals, changers, automatic snapshot lifecycle, native ZFS streams/zvols, selected-file restore, or web-operated restore. Physical EOM is treated as a failed uncertain volume rather than a normal spanning signal; planned volume placement uses conservative generation capacity and keeps packs/slices whole. Worker restart does not resume or append a partially written member: it is quarantined and a retry restages a new archive set.
+Native v2 currently targets attended Full backups to one standalone SAS tape drive. It is unencrypted. It does not yet provide incrementals, changers, automatic snapshot lifecycle or native ZFS streams/zvols. Physical EOM is treated as a failed uncertain volume rather than a normal spanning signal; planned volume placement uses conservative generation capacity and keeps packs/slices whole. Worker restart does not resume or append a partially written member: it is quarantined and a retry restages a new archive set.
 
 Do not rely on this alpha as the only copy of data. Do not destructively prepare a cartridge that may contain data worth preserving in another format.
 

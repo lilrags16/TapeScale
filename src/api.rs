@@ -53,7 +53,7 @@ use crate::{
         is_native_format, DAR_CODEC_VERSION, NATIVE_ADAPTER_VERSION, NATIVE_ENGINE_NAME,
         NATIVE_ENGINE_VERSION, NATIVE_FORMAT_NAME,
     },
-    qualification,
+    native_restore, qualification,
     source_browser::{self, RetainedManifestReference, SourceBrowserError},
     store, VERSION,
 };
@@ -138,6 +138,10 @@ pub fn router(state: AppState, web_dir: PathBuf) -> Router {
         )
         .route("/api/v1/backup-runs/{id}/media", post(assign_backup_media))
         .route("/api/v1/backup-runs/{id}/cancel", post(cancel_backup_run))
+        .route(
+            "/api/v1/backup-runs/{id}/release-spool",
+            post(release_backup_spool),
+        )
         .route("/api/v1/media", get(media).post(create_media))
         .route(
             "/api/v1/media-pools",
@@ -187,6 +191,15 @@ pub fn router(state: AppState, web_dir: PathBuf) -> Router {
         )
         .route("/api/v1/recovery-exercises/{id}", get(recovery_exercise))
         .route("/api/v1/restores/plan", post(plan_restore))
+        .route(
+            "/api/v1/native-restores",
+            get(native_restores).post(queue_native_restore),
+        )
+        .route("/api/v1/native-restores/{id}", get(native_restore_detail))
+        .route(
+            "/api/v1/native-restores/{id}/cancel",
+            post(cancel_native_restore),
+        )
         .route(
             "/api/v1/restore-rehearsals",
             get(restore_rehearsals).post(queue_restore_rehearsal),
@@ -310,8 +323,8 @@ async fn system(State(state): State<AppState>) -> Result<Json<Value>, AppError> 
             "manual_media_spanning": true,
             "per_volume_immediate_physical_readback": true,
             "offline_recovery_utility": "tapescale-recovery",
-            "in_console_restore": "pending",
-            "restore_execution": "pending",
+            "in_console_restore": if state.lab_file_roundtrip_enabled && state.lab_tape_motion_enabled { "native_v2" } else { "disabled" },
+            "restore_execution": "attended_native_v2_complete_or_selected",
             "production_eligible": false
         },
         "laboratory_data_path": {
@@ -383,7 +396,7 @@ async fn system_engine_metadata(
                 (
                     "format".to_owned(),
                     format!(
-                        "TapeScale Native v2 with bounded DAR packs and DAR {DAR_CODEC_VERSION}; the independent tapescale-recovery utility is available while in-console restore remains pending, and the format is not production-qualified"
+                        "TapeScale Native v2 with bounded DAR packs and DAR {DAR_CODEC_VERSION}. Verified v2 recovery points support attended restore to an isolated destination. The independent tapescale-recovery utility remains available."
                     ),
                 ),
                 (
@@ -870,8 +883,16 @@ async fn backup_run(
             .to_owned()
     });
     let run = build_backup_run_view(pool, &request).await?;
+    let spool_release = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('state', state, 'detail', detail, 'staged_bytes', staged_bytes)
+         FROM retained_native_spools WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await?;
     Ok(Json(json!({
         "run": run,
+        "spool_release": spool_release,
         "events": events,
         "artifacts": artifacts,
         "production_eligible": false
@@ -1391,6 +1412,43 @@ struct CancelBackupRunRequest {
 struct DeleteBackupRunRequest {
     #[serde(default)]
     actor_label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseSpoolRequest {
+    confirm_release: bool,
+    actor_label: Option<String>,
+}
+
+async fn release_backup_spool(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<ReleaseSpoolRequest>,
+) -> Result<Json<Value>, AppError> {
+    if !request.confirm_release {
+        return Err(AppError::Invalid(
+            "Confirm removal of this failed run's temporary packs".into(),
+        ));
+    }
+    let actor = backup_actor_label(request.actor_label.as_deref())?;
+    let row = sqlx::query(
+        "INSERT INTO native_spool_releases (run_id, requested_by)
+         SELECT run_id, $2 FROM retained_native_spools
+          WHERE request_id = $1 AND state IN ('retained','blocked')
+         ON CONFLICT (run_id) DO UPDATE SET state = 'queued', requested_at = now(),
+            requested_by = excluded.requested_by, detail = NULL, finished_at = NULL
+         WHERE native_spool_releases.state = 'blocked'",
+    )
+    .bind(parse_uuid_path(&id, "backup run")?)
+    .bind(actor)
+    .execute(require_pool(&state)?)
+    .await?;
+    if row.rows_affected() != 1 {
+        return Err(AppError::Conflict(
+            "This job has no retained spool available for release".into(),
+        ));
+    }
+    Ok(Json(json!({"state": "queued"})))
 }
 
 async fn delete_backup_run(
@@ -2390,17 +2448,14 @@ async fn recovery_point(
     ))
 }
 
-async fn recovery_point_files(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Query(query): Query<BrowserQuery>,
-) -> Result<Response, AppError> {
-    let pool = require_pool(&state)?;
-    let recovery_point_id = parse_uuid_path(&id, "recovery point")?;
+async fn manifest_reference(
+    pool: &PgPool,
+    recovery_point_id: Uuid,
+) -> Result<RetainedManifestReference, AppError> {
     let binding = store::recovery_point_manifest_binding(pool, recovery_point_id)
         .await?
         .ok_or(AppError::NotFound)?;
-    let reference = RetainedManifestReference {
+    Ok(RetainedManifestReference {
         storage_ref: binding.storage_ref.ok_or_else(|| {
             AppError::Blocked("the recovery point has no retained source manifest".to_owned())
         })?,
@@ -2413,7 +2468,24 @@ async fn recovery_point_files(
         manifest_digest: binding.manifest_digest.ok_or_else(|| {
             AppError::Blocked("the recovery point has no retained source manifest".to_owned())
         })?,
-    };
+    })
+}
+
+async fn recovery_point_files(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<BrowserQuery>,
+) -> Result<Response, AppError> {
+    let pool = require_pool(&state)?;
+    let recovery_point_id = parse_uuid_path(&id, "recovery point")?;
+    let reference = manifest_reference(pool, recovery_point_id).await?;
+    let native_v2 = sqlx::query_scalar::<_, bool>(
+        "SELECT format_version = 'tapescale-native-v2' AND status = 'verified'
+         FROM recovery_points WHERE id = $1",
+    )
+    .bind(recovery_point_id)
+    .fetch_one(pool)
+    .await?;
     // A retained manifest can be a large, valid artifact. Serialize this
     // memory-heavy read/hash/decode path so concurrent unauthenticated reads
     // cannot multiply its peak memory use inside the API container.
@@ -2448,8 +2520,8 @@ async fn recovery_point_files(
             "recursive_directories": true,
             "maximum_paths": crate::data_path::MAX_RESTORE_SELECTION_PATHS,
             "hard_link_closure": true,
-            "required_media_policy": "single_volume_selected_execution",
-            "multi_volume_selected_execution": false
+            "required_media_policy": if native_v2 { "complete_recovery_point_media_set" } else { "single_volume_selected_execution" },
+            "multi_volume_selected_execution": native_v2
         }),
     );
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
@@ -2876,6 +2948,90 @@ fn planning_only_restore_scope(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueNativeRestore {
+    recovery_point_id: Uuid,
+    paths: Vec<String>,
+    actor: Option<String>,
+}
+
+async fn native_restores(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    Ok(Json(
+        json!({"restores": native_restore::list(require_pool(&state)?).await?}),
+    ))
+}
+
+async fn native_restore_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let id = parse_uuid_path(&id, "native restore")?;
+    Ok(Json(
+        json!({"restore": native_restore::get(require_pool(&state)?, id).await?}),
+    ))
+}
+
+async fn queue_native_restore(
+    State(state): State<AppState>,
+    Json(request): Json<QueueNativeRestore>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    require_file_roundtrip(&state)?;
+    if !state.lab_tape_motion_enabled || state.demo_mode {
+        return Err(AppError::Blocked(
+            "Enable tape motion on the API and worker before restoring.".into(),
+        ));
+    }
+    let actor = backup_actor_label(request.actor.as_deref())?;
+    let pool = require_pool(&state)?;
+    let scope = authenticated_selection(
+        &state,
+        request.recovery_point_id,
+        native_restore::selection(request.paths),
+    )
+    .await?;
+    let run = native_restore::queue(pool, request.recovery_point_id, &scope, &actor).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"restore":run}))))
+}
+
+async fn cancel_native_restore(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let id = parse_uuid_path(&id, "native restore")?;
+    Ok(Json(
+        json!({"restore": native_restore::cancel(require_pool(&state)?, id).await?}),
+    ))
+}
+
+async fn authenticated_selection(
+    state: &AppState,
+    recovery_point_id: Uuid,
+    requested_selection: ManifestSelectionRequest,
+) -> Result<ResolvedManifestSelection, AppError> {
+    let manifest_reference = manifest_reference(require_pool(state)?, recovery_point_id).await?;
+    let permit = state
+        .retained_manifest_browser_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal("manifest planning concurrency gate closed".to_owned()))?;
+    let evidence_root = state.evidence_root.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let manifest = source_browser::load_retained_manifest(
+            &evidence_root,
+            &manifest_reference,
+            store::RESTORE_MANIFEST_ARTIFACT_MAX_BYTES,
+        )?;
+        resolve_manifest_selection(&manifest, &requested_selection)
+            .map_err(SelectiveRestorePlanningError::Selection)
+    })
+    .await
+    .map_err(|error| AppError::Internal(format!("restore selection task failed: {error}")))?
+    .map_err(map_selective_restore_planning_error)
+}
+
 async fn plan_restore(
     State(state): State<AppState>,
     Json(request): Json<RestorePlanRequest>,
@@ -2952,54 +3108,9 @@ async fn plan_restore(
                 request.estimated_required_bytes,
             )?
         } else {
-            let manifest_binding = store::recovery_point_manifest_binding(pool, recovery_point_id)
-                .await?
-                .ok_or(AppError::NotFound)?;
-            let manifest_reference = RetainedManifestReference {
-                storage_ref: manifest_binding.storage_ref.ok_or_else(|| {
-                    AppError::Blocked(
-                        "the recovery point has no retained source manifest".to_owned(),
-                    )
-                })?,
-                artifact_sha256: manifest_binding.artifact_sha256.ok_or_else(|| {
-                    AppError::Blocked(
-                        "the recovery point has no retained source manifest".to_owned(),
-                    )
-                })?,
-                artifact_size_bytes: manifest_binding.artifact_size_bytes.ok_or_else(|| {
-                    AppError::Blocked(
-                        "the recovery point has no retained source manifest".to_owned(),
-                    )
-                })?,
-                manifest_digest: manifest_binding.manifest_digest.ok_or_else(|| {
-                    AppError::Blocked(
-                        "the recovery point has no retained source manifest".to_owned(),
-                    )
-                })?,
-            };
-            let permit = state
-                .retained_manifest_browser_slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| {
-                    AppError::Internal("manifest planning concurrency gate closed".to_owned())
-                })?;
-            let evidence_root = state.evidence_root.clone();
-            let requested_selection = request.selection.clone();
-            let resolved = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let manifest = source_browser::load_retained_manifest(
-                    &evidence_root,
-                    &manifest_reference,
-                    store::RESTORE_MANIFEST_ARTIFACT_MAX_BYTES,
-                )?;
-                resolve_manifest_selection(&manifest, &requested_selection)
-                    .map_err(SelectiveRestorePlanningError::Selection)
-            })
-            .await
-            .map_err(|error| AppError::Internal(format!("restore selection task failed: {error}")))?
-            .map_err(map_selective_restore_planning_error)?;
+            let resolved =
+                authenticated_selection(&state, recovery_point_id, request.selection.clone())
+                    .await?;
             RestorePlanningScope::AuthenticatedManifest(resolved)
         }
     } else {
@@ -3236,8 +3347,10 @@ async fn plan_restore(
     if let Some(blocker) = &source_manifest_artifact_blocker {
         blockers.push(blocker.clone());
     }
-    let selected_multi_volume =
-        restore_scope.kind() == ManifestSelectionKind::SelectedPaths && aggregate.volumes.len() > 1;
+    let native_v2 = aggregate.recovery_point.format_version == NATIVE_FORMAT_NAME;
+    let selected_multi_volume = !native_v2
+        && restore_scope.kind() == ManifestSelectionKind::SelectedPaths
+        && aggregate.volumes.len() > 1;
     if selected_multi_volume {
         blockers.push(json!({
             "code": "selected_restore_multivolume_unavailable",
@@ -3252,7 +3365,10 @@ async fn plan_restore(
         .iter()
         .map(restore_warning_view)
         .collect::<Vec<_>>();
-    if restore_scope.kind() == ManifestSelectionKind::SelectedPaths && !selected_multi_volume {
+    if restore_scope.kind() == ManifestSelectionKind::SelectedPaths
+        && !selected_multi_volume
+        && !native_v2
+    {
         warnings.push(json!({
             "code": "complete_media_set_required",
             "message": "Path selection narrows restored content, but the recovery point's single retained cartridge is still required."
@@ -3369,9 +3485,9 @@ async fn plan_restore(
         Some("recovery_exercise") => ordered_finalized_volumes && aggregate.volumes.len() == 1,
         _ => false,
     };
-    let native_restore_pending = aggregate.origin.engine_name.as_deref()
-        == Some(NATIVE_ENGINE_NAME)
+    let native = aggregate.origin.engine_name.as_deref() == Some(NATIVE_ENGINE_NAME)
         || is_native_format(&aggregate.recovery_point.format_version);
+    let native_restore_pending = native && !native_v2;
     let execution_supported = state.lab_file_roundtrip_enabled
         && plan_ready
         && !selected_multi_volume
@@ -3415,8 +3531,10 @@ async fn plan_restore(
             ManifestSelectionKind::SelectedPaths =>
                 "The selected retained paths support an attended, read-only restore from this single-volume recovery point into the isolated destination.".to_owned(),
         }
+    } else if native_v2 {
+        "Use Restore from the recovery point to read every tape and extract the selected paths into a new isolated directory. This preview cannot start a restore.".to_owned()
     } else if native_restore_pending {
-        "This TapeScale Native recovery point is cataloged and browseable. Offline recovery is available through the independent tapescale-recovery utility; in-console restore execution remains pending and will not be dispatched from this plan. Any retained planning blockers remain visible for review.".to_owned()
+        "Use the independent tapescale-recovery utility to restore this legacy Native recovery point.".to_owned()
     } else if !plan_ready {
         "Resolve every restore-planning blocker and generate a fresh plan before execution can be considered.".to_owned()
     } else {
@@ -3439,6 +3557,7 @@ async fn plan_restore(
         "selected_logical_bytes": restore_scope.summary().logical_bytes,
         "required_media_policy": match restore_scope.kind() {
             ManifestSelectionKind::CompletePoint => "complete_recovery_point_media_set",
+            ManifestSelectionKind::SelectedPaths if native_v2 => "complete_recovery_point_media_set",
             ManifestSelectionKind::SelectedPaths if selected_multi_volume => "selected_multivolume_execution_blocked",
             ManifestSelectionKind::SelectedPaths => "single_volume_selected_restore"
         },
@@ -3456,8 +3575,8 @@ async fn plan_restore(
         "writes_tape": false,
         "writes_only_to_isolated_destination": true,
         "native_restore_pending": native_restore_pending,
-        "offline_recovery_utility": if native_restore_pending { Some("tapescale-recovery") } else { None },
-        "availability": if native_restore_pending { "pending_native_restore" } else if execution_supported { "available" } else { "unsupported" }
+        "offline_recovery_utility": if native { Some("tapescale-recovery") } else { None },
+        "availability": if native_v2 { "native_restores_api" } else if native_restore_pending { "pending_native_restore" } else if execution_supported { "available" } else { "unsupported" }
     });
     let selection_request = json!({
         "recovery_point_id": recovery_point_id,
@@ -4262,7 +4381,7 @@ async fn preflight(State(state): State<AppState>) -> Result<Json<Value>, AppErro
             "Tape backup engine",
             engine_status,
             if state.lab_file_roundtrip_enabled {
-                "TapeScale Native v2 with DAR 2.8.6 is enabled for bounded-spool, independently packed, compressed, ordered multi-tape Full backups with immediate per-volume physical readback; offline recovery uses tapescale-recovery and in-console restore is pending"
+                "TapeScale Native v2 with DAR 2.8.6 supports multi-tape full backups with immediate physical readback. Restore verified points in the console or use tapescale-recovery offline."
             } else {
                 "The TapeScale Native backup data path is disabled"
             },
@@ -5112,7 +5231,7 @@ mod tests {
         );
         assert_eq!(
             value["operational_backup_data_path"]["in_console_restore"],
-            "pending"
+            "native_v2"
         );
         assert_eq!(
             value["operational_backup_data_path"]["offline_recovery_utility"],

@@ -1,8 +1,16 @@
 # Independent TapeScale Native recovery
 
-Status: the database-independent Native v1/v2 volume capture and full DAR restore path is implemented in `0.2.0-alpha.11`. It has not completed the physical G2 qualification matrix. A successful run is evidence for its exact host, drive, media, archive, metadata, and software revision; it is not a general production claim.
+Status: the database-independent Native v1/v2 volume capture and full DAR restore path is implemented in `0.2.0-alpha.12`. It has not completed the physical G2 qualification matrix. A successful run is evidence for its exact host, drive, media, archive, metadata, and software revision; it is not a general production claim.
 
-The current web console does not dispatch native restores. Use the separately installed `tapescale-recovery` executable on an isolated recovery host.
+## Restore files in the console
+
+1. Open **Restore**, select a retained, verified Native v2 full backup and choose **Restore entire backup** or select paths in its file browser.
+2. Review the selection and required tapes. The restore dataset needs room for the complete encoded archive, the selected output and a reserve of at least 1 GiB or 1%, whichever is larger. The worker checks the space before capture.
+3. Insert the requested cartridge in the original drive. The worker checks its identity before reading. Supply every volume in order, even for a single file. Never prepare a tape you intend to read.
+4. Wait for **Completed**. The worker verifies the archive seal and compares the extracted tree against the selected manifest. Find the output under `native-<restore-id>/files` in your restore dataset. Review it before copying anything back.
+5. Successful restores remove the temporary capture. After a cancellation, interruption or failure, leave partial output isolated and review the run details. Start a new restore in a fresh directory.
+
+The console accepts a source manifest up to 256 MiB. For larger manifests, recovery without the original database or Native v1, use the independent utility on a clean host as described below.
 
 ## What must survive a disaster
 
@@ -153,7 +161,7 @@ Bundle inspection validates its outer manifest and references; it does not read 
 - manual standalone-drive cartridge changes only;
 - no encrypted archive or key recovery;
 - no native ZFS-send recovery;
-- no web-console native restore execution;
+- web recovery requires the original drive and a verified Native v2 recovery point that is still within retention.
 - no automatic catalog import back into a new TapeScale database;
 - no writer restart/resume within a partially written v2 volume;
 - no general qualification yet for ACLs, xattrs, sparse files, hard links, unusual names, all compression modes, all LTO generations, multi-volume boundaries, wrong-media handling, or controlled interruption.

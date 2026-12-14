@@ -1459,8 +1459,8 @@ async fn operational_backup_requests_schedule_and_assign_media_durably() {
     )
     .await
     .expect("second eligible scratch cartridge should persist");
-    qualify_backup_media(&pool, &drive, &decoy_scratch).await;
-
+    // Remove the archive tape from the readback exercise before attempting
+    // destructive preparation of a different cartridge.
     let mut unloaded_observation = loaded_drive_observation();
     unloaded_observation.ready = Some(false);
     unloaded_observation.medium_loaded = Some(false);
@@ -1474,6 +1474,7 @@ async fn operational_backup_requests_schedule_and_assign_media_durably() {
     store::record_drive_observation(&pool, &reloaded_observation)
         .await
         .expect("reloaded observation should restore drive readiness");
+    qualify_backup_media(&pool, &drive, &decoy_scratch).await;
 
     let unprobed_readiness = store::backup_media_readiness(&pool, assignment_profile.id, None)
         .await
@@ -1917,6 +1918,52 @@ async fn operational_backup_requests_schedule_and_assign_media_durably() {
         .expect("cancelled data run should remain durable");
     assert_eq!(cancelled_assignment.state, "cancelled");
     assert!(!cancelled_assignment.media_write_started);
+    // Only an explicit, retained Native v2 spool is eligible. Neither the
+    // endpoint nor the cleanup worker takes a filesystem path from a client.
+    let release = |confirm| {
+        api_request(
+            &application,
+            Method::POST,
+            format!(
+                "/api/v1/backup-runs/{}/release-spool",
+                assignment_request.id
+            ),
+            json!({"confirm_release": confirm}),
+        )
+    };
+    assert_eq!(release(true).await.status(), StatusCode::CONFLICT);
+    let scratch_spool = tempfile::tempdir().unwrap();
+    let retained = scratch_spool.path().join(assignment.id.to_string());
+    fs::create_dir(&retained).unwrap();
+    sqlx::query("UPDATE single_tape_data_runs SET result=result || jsonb_build_object('spool_retained',$2::text) WHERE id=$1")
+        .bind(assignment.id).bind(retained.to_str().unwrap()).execute(&pool).await.unwrap();
+    assert_eq!(release(false).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(release(true).await.status(), StatusCode::OK);
+    assert_eq!(release(true).await.status(), StatusCode::CONFLICT);
+    assert!(retained.exists());
+    let mut config = tapescale::config::Config::from_env().unwrap();
+    config.native_spool_dir = scratch_spool.path().to_path_buf();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let sas = tapescale::device::SasDiscoveryConfig {
+        devices: vec![],
+        sysfs_root: retained.join("no-sysfs"),
+        mt_path: retained.join("no-mt"),
+    };
+    tapescale::data_run::process_single_tape_data_runs(&pool, &sas, &config, Uuid::now_v7(), &stop)
+        .await
+        .unwrap();
+    assert!(!retained.exists());
+    let detail = response_json(
+        api_request(
+            &application,
+            Method::GET,
+            format!("/api/v1/backup-runs/{}", assignment_request.id),
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(detail["spool_release"]["state"], "released");
     let cancelled_request = backup_ops::get_backup_request(&pool, assignment_request.id)
         .await
         .expect("cancelled assigned request should reload")
@@ -2917,5 +2964,587 @@ async fn terminal_backup_jobs_can_be_deleted_without_erasing_evidence() {
         .execute(&admin)
         .await
         .expect("isolated integration schema should clean up");
+    admin.close().await;
+}
+
+/// Drive and tape reads are supplied as fixture observations. All handoffs,
+/// leases, write boundaries, pack receipts and seal checks use the real store.
+#[tokio::test]
+async fn native_v2_three_volume_handoff_requires_current_preparation_and_atomic_readback() {
+    use tapescale::{
+        native_archive::sha256_bytes,
+        native_format::{ordered_sha256_digest, NativeArchiveSetSeal, NativeSealedVolume},
+        native_tape::{preparation_volume_identity, rolling_archive_volume_identity},
+    };
+
+    let Some((pool, admin, schema)) = isolated_database().await else {
+        return;
+    };
+    let drive = create_loaded_drive(&pool).await;
+    let mut tapes = Vec::new();
+    for order in 1..=3 {
+        let tape = store::create_media(
+            &pool,
+            &NewMedia {
+                internal_label: format!("THREE-TAPE-{order}"),
+                barcode: None,
+                media_generation: 9,
+                media_format: "LTO-9".to_owned(),
+                worm: false,
+            },
+        )
+        .await
+        .unwrap();
+        qualify_backup_media(&pool, &drive, &tape).await;
+        tapes.push(tape);
+    }
+    let profile = create_backup_profile(&pool, "Three volume handoff", "three-tape", false).await;
+    let request = backup_ops::create_manual_backup_request(
+        &pool,
+        profile.id,
+        "three-volume-handoff",
+        "Integration operator",
+    )
+    .await
+    .unwrap()
+    .record()
+    .clone();
+    let first = &tapes[0];
+    let device = drive.observed_path.as_deref().unwrap();
+    let observed = loaded_drive_observation();
+    store::record_drive_observation(&pool, &observed)
+        .await
+        .unwrap();
+    let identity = store::record_loaded_tape_identity(
+        &pool,
+        drive.id,
+        &drive.stable_id,
+        device,
+        Some(&preparation_volume_identity(first.id)),
+        true,
+        None,
+        observed.observed_at,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        identity,
+        store::LoadedTapeIdentityResolution::Known(_)
+    ));
+    assert!(matches!(
+        store::queue_qualification_run(
+            &pool,
+            drive.id,
+            &drive.stable_id,
+            tapes[1].id,
+            &tapes[1].internal_label,
+            true,
+            true,
+        )
+        .await
+        .unwrap(),
+        QueueQualificationRunResult::Blocked(_)
+    ));
+    let QueueSingleTapeDataRunResult::Queued(run) = store::attach_single_tape_backup_run(
+        &pool,
+        profile.id,
+        request.id,
+        request.job_run_id,
+        &request.trigger_kind,
+        request.scheduled_occurrence.as_deref(),
+        profile.retention_days,
+        drive.id,
+        &drive.stable_id,
+        first.id,
+        &first.internal_label,
+        true,
+        true,
+        true,
+    )
+    .await
+    .unwrap() else {
+        panic!("the first prepared tape should be accepted");
+    };
+    let store::ClaimSingleTapeDataRunResult::Claimed(claim) =
+        store::claim_next_single_tape_data_run(&pool, Uuid::now_v7())
+            .await
+            .unwrap()
+    else {
+        panic!("the worker should claim this archive");
+    };
+    let source = tempfile::tempdir().unwrap();
+    let evidence = tempfile::tempdir().unwrap();
+    for n in 1..=3 {
+        fs::write(source.path().join(format!("video-{n}")), vec![n; 1024]).unwrap();
+    }
+    let tree = build_manifest(source.path()).unwrap();
+    let artifact = persist_manifest(
+        &evidence.path().join(run.id.to_string()),
+        "source-manifest",
+        &tree,
+    )
+    .unwrap();
+    let manifest = artifact.artifact_sha256;
+    assert!(store::append_single_tape_data_artifact(
+        &pool,
+        &claim,
+        "source_manifest",
+        artifact.storage_path.to_str().unwrap(),
+        &manifest,
+        artifact.size_bytes,
+        json!({"manifest_digest":tree.digest_sha256}),
+    )
+    .await
+    .unwrap());
+    assert!(store::transition_single_tape_data_phase(
+        &pool,
+        &claim,
+        store::SingleTapeDataPhase::Writing,
+        json!({}),
+    )
+    .await
+    .unwrap());
+    assert!(store::begin_native_v2_producer(&pool, &claim, 1024, 8192)
+        .await
+        .unwrap());
+
+    // Force a handoff after every pack, including the historical tape 2 -> 3 failure.
+    let mut volumes: Vec<NativeSealedVolume> = Vec::new();
+    let mut packs = Vec::new();
+    for ordinal in 1..=3_u32 {
+        let pack = store::NativeV2StagedPack {
+            pack_ordinal: ordinal as i32,
+            pack_id: Uuid::now_v7(),
+            content_sha256: sha256_bytes(format!("pack-{ordinal}").as_bytes()),
+            catalog_sha256: sha256_bytes(format!("catalog-{ordinal}").as_bytes()),
+            logical_bytes: 1024,
+            encoded_bytes: 1024,
+            storage_ref: format!("/spool/pack-{ordinal}"),
+            manifest_entry_start: u64::from(ordinal),
+            manifest_entry_count: 1,
+            tape_file_count: 3,
+        };
+        assert!(store::record_native_v2_staged_pack(&pool, &claim, &pack)
+            .await
+            .unwrap());
+        packs.push(pack);
+        volumes.push(NativeSealedVolume {
+            volume_ordinal: ordinal,
+            archive_volume_id: Uuid::now_v7(),
+            previous_archive_volume_id: volumes.last().map(|v| v.archive_volume_id),
+            previous_volume_index_sha256: volumes.last().map(|v| v.index_sha256.clone()),
+            index_sha256: sha256_bytes(format!("index-{ordinal}").as_bytes()),
+            first_pack_ordinal: ordinal,
+            pack_count: 1,
+            encoded_bytes: 1024,
+            logical_bytes: 1024,
+            entry_count: 1,
+        });
+    }
+    let pack_hash = ordered_sha256_digest(packs.iter().map(|p| p.content_sha256.as_str())).unwrap();
+    let catalog_hash =
+        ordered_sha256_digest(packs.iter().map(|p| p.catalog_sha256.as_str())).unwrap();
+    assert!(
+        store::mark_native_v2_producer_complete(&pool, &claim, 3, 3072, &pack_hash)
+            .await
+            .unwrap()
+    );
+    let seal = NativeArchiveSetSeal::new(
+        run.archive_id,
+        manifest,
+        catalog_hash,
+        pack_hash,
+        3072,
+        3072,
+        3,
+        volumes,
+        Utc::now(),
+    )
+    .unwrap();
+    for (tape, volume) in tapes.iter().zip(&seal.volumes) {
+        let order = volume.volume_ordinal as i32;
+        if order > 1 {
+            let store::DataRunMediaRequestResult::Ready(pending) =
+                store::ensure_data_run_media_request(
+                    &pool,
+                    &claim,
+                    "backup_write",
+                    order,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("could not request tape {order}");
+            };
+            let authorization = store::NewDataRunMediaAuthorization {
+                data_run_id: run.id,
+                request_id: pending.id,
+                drive_id: drive.id,
+                expected_stable_id: &drive.stable_id,
+                cartridge_id: tape.id,
+                typed_cartridge_label: &tape.internal_label,
+                loaded_media_confirmed: true,
+                destructive_overwrite_confirmed: true,
+                confirmation_evidence: json!({"volume_sequence":order}),
+            };
+            let old_drive = store::list_drives(&pool).await.unwrap().remove(0);
+            assert!(old_drive.health["loaded_cartridge_id"].is_null());
+            if order == 3 {
+                let mut loading = loaded_drive_observation();
+                loading.status = "io_in_flight".to_owned();
+                loading.in_flight = Some(1);
+                loading.ready = None;
+                loading.medium_loaded = None;
+                assert!(
+                    store::record_drive_observation(&pool, &loading)
+                        .await
+                        .unwrap()
+                        .reconciled
+                );
+            }
+            // Even a fast loaded-to-loaded swap requires a new probe after unload.
+            let mut observed = loaded_drive_observation();
+            observed.loaded_media_generation = Some(8);
+            store::record_drive_observation(&pool, &observed)
+                .await
+                .unwrap();
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    if attempt == 2 {
+                        observed = loaded_drive_observation();
+                        store::record_drive_observation(&pool, &observed)
+                            .await
+                            .unwrap();
+                    }
+                    store::record_loaded_tape_identity(
+                        &pool,
+                        drive.id,
+                        &drive.stable_id,
+                        device,
+                        Some(&preparation_volume_identity(tape.id)),
+                        true,
+                        None,
+                        observed.observed_at,
+                    )
+                    .await
+                    .unwrap();
+                }
+                let store::BackupMediaReadinessResult::Readiness(ready) =
+                    store::backup_continuation_media_readiness(&pool, profile.id, run.id)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("continuation readiness missing");
+                };
+                let result = store::authorize_data_run_media(&pool, &authorization)
+                    .await
+                    .unwrap();
+                if attempt == 2 {
+                    assert_eq!(ready.candidates.len(), 1, "{ready:?}");
+                    assert_eq!(ready.candidates[0].cartridge_id, tape.id);
+                    assert!(
+                        matches!(
+                            result,
+                            store::AuthorizeDataRunMediaResult::Authorized { .. }
+                        ),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(ready.candidates.is_empty());
+                    assert!(matches!(
+                        result,
+                        store::AuthorizeDataRunMediaResult::Blocked(_)
+                    ));
+                }
+            }
+            assert!(store::mark_data_run_media_loaded(&pool, &claim, pending.id)
+                .await
+                .unwrap());
+        }
+        let name = rolling_archive_volume_identity(run.archive_id, volume.volume_ordinal);
+        assert!(
+            store::mark_data_run_volume_write_started(&pool, &claim, order, &name)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store::mark_data_run_volume_labeled(&pool, &claim, order, &name)
+                .await
+                .unwrap()
+        );
+        assert!(store::assign_native_v2_pack(&pool, &claim, order, order, 2)
+            .await
+            .unwrap());
+        assert!(
+            store::mark_native_v2_pack_write_started(&pool, &claim, order)
+                .await
+                .unwrap()
+        );
+        assert!(store::mark_native_v2_pack_written(&pool, &claim, order)
+            .await
+            .unwrap());
+        assert!(
+            store::mark_native_v2_pack_spool_reclaimed(&pool, &claim, order)
+                .await
+                .unwrap()
+        );
+        let evidence = store::NativeV2VerifiedVolume {
+            volume_order: order,
+            archive_volume_id: volume.archive_volume_id,
+            previous_archive_volume_id: volume.previous_archive_volume_id,
+            previous_index_sha256: volume.previous_volume_index_sha256.clone(),
+            engine_volume_name: name.clone(),
+            header_sha256: sha256_bytes(name.as_bytes()),
+            index_sha256: volume.index_sha256.clone(),
+            tape_file_count: if order == 3 { 8 } else { 7 },
+            encoded_bytes: volume.encoded_bytes,
+            first_record: format!("{name}-header"),
+            last_record: format!("{name}-trailer"),
+            archive_final: order == 3,
+            archive_seal_sha256: (order == 3).then(|| seal.archive_set_sha256.clone()),
+            pack_files: vec![(order, 2)],
+        };
+        if order > 1 {
+            let mut invalid = evidence.clone();
+            invalid.previous_index_sha256 = Some(sha256_bytes(b"wrong predecessor"));
+            assert!(
+                !store::mark_native_v2_volume_verified(&pool, &claim, &invalid)
+                    .await
+                    .unwrap()
+            );
+            let loaded = store::open_data_run_media_request(&pool, run.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded.state, "loaded");
+            assert!(
+                !store::complete_data_run_media_request(&pool, &claim, loaded.id, false)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            store::mark_native_v2_volume_verified(&pool, &claim, &evidence)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store::mark_native_v2_volume_verified(&pool, &claim, &evidence)
+                .await
+                .unwrap()
+        );
+        assert!(store::open_data_run_media_request(&pool, run.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let completed: Vec<i32> = sqlx::query_scalar(
+        "SELECT volume_order FROM single_tape_data_media_requests
+          WHERE single_tape_data_run_id = $1 AND state = 'completed' ORDER BY volume_order",
+    )
+    .bind(run.id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(completed, vec![2, 3]);
+    assert!(store::commit_native_v2_archive_seal(
+        &pool,
+        &claim,
+        &store::NativeV2ArchiveSealEvidence {
+            final_archive_volume_id: seal.final_archive_volume_id,
+            source_manifest_sha256: seal.source_manifest_sha256,
+            pack_catalog_root_sha256: seal.pack_catalog_root_sha256,
+            volume_count: 3,
+            pack_count: 3,
+            total_encoded_bytes: 3072,
+            total_logical_bytes: 3072,
+            total_entries: 3,
+            ordered_volume_index_sha256: seal.ordered_volume_index_sha256,
+            ordered_pack_sha256: seal.ordered_pack_sha256,
+            archive_set_sha256: seal.archive_set_sha256.clone(),
+            evidence: json!({}),
+            completed_at: seal.completed_at,
+        }
+    )
+    .await
+    .unwrap());
+    let ordered = seal
+        .volumes
+        .iter()
+        .map(|volume| {
+            let name = rolling_archive_volume_identity(run.archive_id, volume.volume_ordinal);
+            json!({
+                "volume_order":volume.volume_ordinal,
+                "archive_volume_id":volume.archive_volume_id,
+                "volume_name":name,
+                "header_sha256":sha256_bytes(name.as_bytes()),
+                "index_sha256":volume.index_sha256,
+                "tape_file_count": if volume.volume_ordinal==3 {8} else {7},
+                "encoded_bytes":volume.encoded_bytes,
+                "first_record":format!("{name}-header"),
+                "last_record":format!("{name}-trailer"),
+                "engine_record_id":volume.index_sha256
+            })
+        })
+        .collect::<Vec<_>>();
+    assert!(store::append_single_tape_data_artifact(
+        &pool,
+        &claim,
+        "engine_write",
+        "/integration/engine-write.json",
+        &sha256_bytes(b"engine"),
+        6,
+        json!({"volumes":ordered,"finalized":true,"archive_codec":"dar"}),
+    )
+    .await
+    .unwrap());
+    for phase in [
+        store::SingleTapeDataPhase::Written,
+        store::SingleTapeDataPhase::Verifying,
+    ] {
+        assert!(
+            store::transition_single_tape_data_phase(&pool, &claim, phase, json!({}))
+                .await
+                .unwrap()
+        );
+    }
+    let finalized = store::finalize_single_tape_backup_pass(
+        &pool,&claim,&store::SingleTapePassEvidence {
+            engine_operation_id:format!("tapescale-native-v2:{}",run.archive_id),
+            engine_volume_name:ordered[0]["volume_name"].as_str().unwrap().to_owned(),
+            engine_record_id:seal.volumes[0].index_sha256.clone(),
+            first_record:ordered[0]["first_record"].as_str().unwrap().to_owned(),
+            last_record:Some(ordered[2]["last_record"].as_str().unwrap().to_owned()),
+            logical_bytes:3072, encoded_bytes:3072, file_count:3, coverage:json!({}),
+            full_readback_evidence:json!({"physical_media_readback":true,"archive_set_sha256":seal.archive_set_sha256}),
+            restore_test_evidence:json!({"outcome":"not_run"}), result:json!({}),
+        }
+    ).await.unwrap();
+    let store::FinalizeSingleTapeDataResult::Passed {
+        recovery_point_id, ..
+    } = finalized
+    else {
+        panic!("Could not seal the simulated archive: {finalized:?}");
+    };
+    let web = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let application = api::router(
+        AppState::new(
+            Some(pool.clone()),
+            false,
+            true,
+            true,
+            true,
+            PathBuf::from("/source"),
+            destination.path().to_path_buf(),
+        )
+        .with_evidence_root(evidence.path().to_path_buf()),
+        web.path().to_path_buf(),
+    );
+    let queue = |paths: Value| {
+        api_request(
+            &application,
+            Method::POST,
+            "/api/v1/native-restores".into(),
+            json!({"recovery_point_id":recovery_point_id, "paths":paths, "actor":"Integration operator"}),
+        )
+    };
+    assert!(!queue(json!(["../outside"])).await.status().is_success());
+    let selected = queue(json!(["video-2"])).await;
+    let code = selected.status();
+    let body = response_json(selected).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+    let selected = &body["restore"];
+    assert_eq!(selected["logical_bytes"], 1024);
+    assert_eq!(selected["media_labels"].as_array().unwrap().len(), 3);
+    assert_eq!(queue(json!([])).await.status(), StatusCode::CONFLICT);
+    let cancel = api_request(
+        &application,
+        Method::POST,
+        format!(
+            "/api/v1/native-restores/{}/cancel",
+            selected["id"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(response_json(cancel).await["restore"]["state"], "cancelled");
+    let full = response_json(queue(json!([])).await).await;
+    assert_eq!(full["restore"]["logical_bytes"], 3072);
+    let id = full["restore"]["id"].as_str().unwrap();
+    let mut config = tapescale::config::Config::from_env().unwrap();
+    config.demo_mode = false;
+    config.lab_tape_motion_enabled = true;
+    config.lab_file_roundtrip_enabled = true;
+    config.restore_root = destination.path().to_path_buf();
+    // The fixture supplies only status observations. Missing sysfs and mt
+    // prevent any access to a real drive, even when a host maps its devices.
+    let sas = tapescale::device::SasDiscoveryConfig {
+        devices: vec![PathBuf::from(device)],
+        sysfs_root: destination.path().join("no-sysfs"),
+        mt_path: destination.path().join("no-mt"),
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let step = || tapescale::native_restore::process(&pool, &sas, &config, &stop);
+    let detail = || {
+        api_request(
+            &application,
+            Method::GET,
+            format!("/api/v1/native-restores/{id}"),
+            Value::Null,
+        )
+    };
+    step().await.unwrap();
+    assert_eq!(
+        response_json(detail().await).await["restore"]["state"],
+        "waiting_for_media"
+    );
+    for order in [3, 1] {
+        let fresh = loaded_drive_observation();
+        store::record_drive_observation(&pool, &fresh)
+            .await
+            .unwrap();
+        store::record_loaded_tape_identity(
+            &pool,
+            drive.id,
+            &drive.stable_id,
+            device,
+            Some(&rolling_archive_volume_identity(run.archive_id, order)),
+            true,
+            None,
+            fresh.observed_at,
+        )
+        .await
+        .unwrap();
+        step().await.unwrap();
+        let body = response_json(detail().await).await;
+        if order == 3 {
+            assert_eq!(body["restore"]["state"], "waiting_for_media", "{body}");
+        } else {
+            assert_eq!(body["restore"]["state"], "failed", "{body}");
+            assert!(
+                body["restore"]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Drive status changed"),
+                "{body}"
+            );
+        }
+    }
+    let released: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM resource_leases WHERE owner_id=$1 AND released_at IS NOT NULL",
+    )
+    .bind(Uuid::parse_str(id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(released, 2);
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
     admin.close().await;
 }

@@ -1,6 +1,6 @@
 # Architecture
 
-TapeScale is a control plane for durable LTO protection on TrueNAS. `0.2.0-alpha.11` writes **TapeScale Native v2**, a self-describing on-tape format owned by TapeScale. Native v2 replaces v1's whole-archive disk stage with independently finalized DAR packs in a bounded rolling spool. DAR 2.8.6 is a separately executed archive codec; it does not own cartridge identity, tape motion, media handoff, verification evidence, retention, or recovery policy.
+TapeScale is a control plane for durable LTO protection on TrueNAS. `0.2.0-alpha.12` writes **TapeScale Native v2**, a self-describing on-tape format owned by TapeScale. Native v2 replaces v1's whole-archive disk stage with independently finalized DAR packs in a bounded rolling spool. DAR 2.8.6 is a separately executed archive codec; it does not own cartridge identity, tape motion, media handoff, verification evidence, retention, or recovery policy.
 
 The active runtime has no Bacula package or daemon dependency. Bacula-specific source modules and historical database values remain only so failed earlier-alpha rows can be read as audit history; new profiles, preparation runs, backups, and recovery media use the native contract.
 
@@ -120,7 +120,7 @@ Every member carries the authenticated source manifest and typed pack records. E
 
 `tapescale-recovery restore-native-archive` requires every declared volume and pack. It rehashes all capture files, decodes native metadata again, tests and extracts the independent DAR packs in order, inventories the restored tree, and compares it to the captured source manifest.
 
-This is an implemented database-independent path, but it is not yet exposed as a web Restore run and does not constitute physical qualification. Capture storage contains plaintext archive data and must be protected.
+The web restore queue uses the same decoder, ties capture to the retained header and index digests, and checks either the complete or selected manifest. Capture storage contains plaintext archive data and must be protected.
 
 ## Persistence model
 
@@ -156,7 +156,7 @@ Inventory labels and barcodes are human/custody metadata; the native UUID read f
 - pre-write failures delete unused temporary packs and leave tape untouched;
 - after a complete pack's tape files close durably, its disk copy may be reclaimed to keep the spool bounded; the archive remains invalid until the containing volume passes full physical readback;
 - post-boundary failures mark touched media uncertain and never promote a partial set;
-- an interrupted partial volume is quarantined; alpha.11 does not resume or append mid-volume, so a retry creates and restages a new archive set;
+- an interrupted partial volume is quarantined; alpha.12 does not resume or append mid-volume, so a retry creates and restages a new archive set;
 - cancellation is cooperative at safe boundaries because blocking kernel tape I/O cannot be forcibly made atomic;
 - wrong tape, identity conflict, lease loss, device replacement, reset position, malformed native metadata, length/hash mismatch, source mutation, or failed cleanup prevents recovery-point creation;
 - terminal evidence never upgrades a broader hardware/format qualification state.
@@ -165,4 +165,4 @@ Inventory labels and barcodes are human/custody metadata; the native UUID read f
 
 Implemented: native preparation, graphical snapshot selection, bounded inventory, independently tested batched DAR-pack production, bounded rolling spool, manual multi-tape write, immediate full-volume physical readback, chained archive-set sealing, recovery point/evidence retention, manifest browsing, and independent offline v1/v2 capture/restore.
 
-Open: in-console native restore, selected-file native extraction, incrementals, encryption, changer automation, automatic snapshots, native ZFS send, mid-volume restart/resume, metadata signing, authentication/RBAC, and the physical qualification matrix.
+Open: incrementals, encryption, changer automation, automatic snapshots, native ZFS send, mid-volume restart/resume, metadata signing, authentication/RBAC, and the physical qualification matrix.

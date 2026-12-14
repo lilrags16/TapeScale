@@ -101,6 +101,17 @@ jobs:
               --entrypoint /usr/local/bin/ci-native-dar-roundtrip \
               tapescale:ci
           done
+      - name: Exercise three-volume capture and full and selected restores
+        run: |
+          set -euo pipefail
+          runtime=$(docker create tapescale:ci)
+          trap 'docker rm "$runtime" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/native-dar"
+          docker cp "$runtime:/usr/local/bin/dar" "$RUNNER_TEMP/native-dar/dar"
+          docker cp "$runtime:/usr/local/lib" "$RUNNER_TEMP/native-dar/lib"
+          export TAPESCALE_TEST_DAR="$RUNNER_TEMP/native-dar/dar"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/native-dar/lib"
+          cargo test --lib --locked recovery::roundtrip::three_volume_dar_capture_restore_and_corruption -- --ignored --exact
       - name: Verify capability-free native spool access
         run: |
           set -euo pipefail

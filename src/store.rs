@@ -2414,9 +2414,21 @@ pub async fn record_drive_observation(
                  AND drives.firmware IS NOT DISTINCT FROM EXCLUDED.firmware
                  AND $11
                  AND NOT $12
-                 AND $13
                  AND $14
-                 AND $15,
+                 AND (($13 AND $15) OR (
+                     EXCLUDED.health->>'status' IN ('io_in_flight', 'status_timeout', 'status_error')
+                     AND (EXISTS (
+                         SELECT 1 FROM single_tape_data_runs run
+                         JOIN single_tape_data_media_requests request
+                           ON request.single_tape_data_run_id = run.id
+                         WHERE run.drive_id = drives.id AND run.state = 'running'
+                           AND request.phase = 'backup_write'
+                           AND request.state IN ('pending', 'authorized')
+                     ) OR EXISTS (
+                         SELECT 1 FROM native_restores nr
+                          WHERE nr.drive_id = drives.id AND nr.state = 'waiting_for_media'
+                     ))
+                 )),
              qualification_status = CASE
                  WHEN drives.vendor IS DISTINCT FROM EXCLUDED.vendor
                    OR drives.model IS DISTINCT FROM EXCLUDED.model
@@ -2429,9 +2441,12 @@ pub async fn record_drive_observation(
              health = EXCLUDED.health || CASE
                  WHEN drives.health->>'medium_loaded' = 'true'
                   AND EXCLUDED.health->>'medium_loaded' = 'true'
+                  AND drives.last_observed_at >= EXCLUDED.last_observed_at - interval '2 minutes'
                   AND drives.observed_path IS NOT DISTINCT FROM EXCLUDED.observed_path
                   AND drives.health->'device_major' = EXCLUDED.health->'device_major'
                   AND drives.health->'device_minor' = EXCLUDED.health->'device_minor'
+                  AND drives.health->'loaded_media_generation'
+                      IS NOT DISTINCT FROM EXCLUDED.health->'loaded_media_generation'
                  THEN jsonb_build_object(
                      'loaded_tape_volume_name', drives.health->'loaded_tape_volume_name',
                      'loaded_tape_identity_status', drives.health->'loaded_tape_identity_status',
@@ -2469,6 +2484,41 @@ pub async fn record_drive_observation(
         .await?;
     transaction.commit().await?;
     Ok(record)
+}
+
+/// Invalidate a now-stale preparation record before a write, or forget a
+/// successfully unloaded cartridge even if it is replaced between samples.
+/// Both operations retain the drive's hardware binding.
+async fn clear_data_run_tape_identity(
+    transaction: &mut Transaction<'_, Postgres>,
+    run: &SingleTapeDataRunRecord,
+    unloaded: bool,
+) -> Result<bool, sqlx::Error> {
+    let status = if unloaded {
+        json!({
+            "ready": null, "medium_loaded": null, "at_bot": null,
+            "loaded_media_generation": null, "raw_mt_status": null,
+            "status": "waiting_for_media",
+            "status_detail": "Previous tape unloaded. Waiting for the next prepared tape."
+        })
+    } else {
+        json!({})
+    };
+    let cleared = sqlx::query(
+        "UPDATE drives SET health = (health - ARRAY[
+             'loaded_tape_volume_name', 'loaded_tape_identity_status',
+             'loaded_tape_identity_verified', 'loaded_tape_identity_observed_at',
+             'loaded_cartridge_id', 'loaded_cartridge_label', 'loaded_tape_probe_detail'
+         ]) || $4::jsonb
+         WHERE id = $1 AND stable_id = $2 AND observed_path = $3",
+    )
+    .bind(run.drive_id)
+    .bind(&run.expected_stable_id)
+    .bind(&run.expected_path)
+    .bind(status)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(cleared.rows_affected() == 1)
 }
 
 /// Retain the native identity read from file zero on the currently loaded tape.
@@ -3478,12 +3528,7 @@ async fn queue_qualification_run_inner(
     };
 
     let correlation_id = Uuid::now_v7();
-    let observed_media_generation = drive
-        .health
-        .get("loaded_media_generation")
-        .and_then(Value::as_i64)
-        .and_then(|value| i16::try_from(value).ok())
-        .filter(|value| (1..=10).contains(value));
+    let observed_media_generation = loaded_media_generation(&drive);
     let blocker = if drive.stable_id != expected_stable_id {
         Some("the requested stable identity does not match the current drive".to_owned())
     } else if !scratch_media_confirmed || !destructive_overwrite_confirmed {
@@ -3495,6 +3540,8 @@ async fn queue_qualification_run_inner(
         Some("the typed cartridge label does not exactly match the selected cartridge".to_owned())
     } else if let Some(reason) = drive_motion_blocker(&drive) {
         Some(reason)
+    } else if detected_loaded_cartridge_id(&drive).is_some_and(|id| id != cartridge.id) {
+        Some("the loaded tape belongs to a different registered cartridge".to_owned())
     } else if observed_media_generation.is_none() {
         Some(
             "the loaded tape did not report a recognized LTO generation; TapeScale will not guess media capacity for a destructive preparation"
@@ -3602,9 +3649,9 @@ async fn queue_qualification_run_inner(
              expected_vendor, expected_model, expected_serial, expected_wwn, expected_firmware,
              expected_cartridge_label, expected_media_generation, expected_media_format,
              scratch_media_confirmed, destructive_overwrite_confirmed,
-             idempotency_key, request_fingerprint, requested_by_label, correlation_id)
+             idempotency_key, request_fingerprint, requested_by_label, correlation_id, result)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                 $11, $12, $13, $14, $15, $16, $17, 'local-api', $18)",
+                 $11, $12, $13, $14, $15, $16, $17, 'local-api', $18, $19)",
     )
     .bind(id)
     .bind(drive_id)
@@ -3624,6 +3671,9 @@ async fn queue_qualification_run_inner(
     .bind(idempotency.map(|(key, _)| key))
     .bind(idempotency.map(|(_, fingerprint)| fingerprint))
     .bind(correlation_id)
+    .bind(json!({
+        "expected_loaded_tape_volume_name": drive.health["loaded_tape_volume_name"]
+    }))
     .execute(&mut *transaction)
     .await?;
     let reservation = format!("qualification:{id}");
@@ -3983,18 +4033,22 @@ pub async fn finish_qualification_run(
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         });
-    sqlx::query(
-        "UPDATE cartridges
-         SET on_tape_identity = $1,
-             identity_status = CASE WHEN $1::text IS NULL THEN 'unknown' ELSE 'reconciled' END,
-             health_status = $2, updated_at = now()
-         WHERE id = $3",
-    )
-    .bind(on_tape_identity)
-    .bind(cartridge_health)
-    .bind(claim.run.cartridge_id)
-    .execute(&mut *transaction)
-    .await?;
+    // A pre-dispatch refusal must not erase the selected cartridge's
+    // inventory or quarantine when the operator inserted a different tape.
+    if state != QualificationTerminalState::Blocked || result["command_dispatched"] != false {
+        sqlx::query(
+            "UPDATE cartridges
+             SET on_tape_identity = $1,
+                 identity_status = CASE WHEN $1::text IS NULL THEN 'unknown' ELSE 'reconciled' END,
+                 health_status = $2, updated_at = now()
+             WHERE id = $3",
+        )
+        .bind(on_tape_identity)
+        .bind(cartridge_health)
+        .bind(claim.run.cartridge_id)
+        .execute(&mut *transaction)
+        .await?;
+    }
     append_qualification_event(
         &mut transaction,
         claim.run.id,
@@ -4044,6 +4098,13 @@ fn qualification_run_blocker(
     }
     if let Some(reason) = drive_motion_blocker(drive) {
         return Some(reason);
+    }
+    if detected_loaded_cartridge_id(drive).is_some_and(|id| id != cartridge.id)
+        || loaded_media_generation(drive) != run.expected_media_generation
+    {
+        return Some(
+            "the loaded tape identity or LTO generation changed before preparation".to_owned(),
+        );
     }
     if cartridge.id != run.cartridge_id
         || cartridge.internal_label != run.expected_cartridge_label
@@ -4970,6 +5031,24 @@ fn detected_loaded_cartridge_id(drive: &DriveRecord) -> Option<Uuid> {
     .and_then(|id| Uuid::parse_str(id).ok())
 }
 
+fn loaded_media_generation(drive: &DriveRecord) -> Option<i16> {
+    drive.health["loaded_media_generation"]
+        .as_i64()
+        .and_then(|value| i16::try_from(value).ok())
+        .filter(|value| (1..=10).contains(value))
+}
+
+fn loaded_prepared_cartridge_id(drive: &DriveRecord) -> Option<Uuid> {
+    let id = detected_loaded_cartridge_id(drive)?;
+    (drive.health["at_bot"].as_bool() == Some(true)
+        && drive.health["position_lost"].as_bool() != Some(true)
+        && drive.health["loaded_tape_volume_name"]
+            .as_str()
+            .and_then(preparation_identity_cartridge_id)
+            == Some(id))
+    .then_some(id)
+}
+
 fn loaded_tape_identity_blocker(drive: &DriveRecord) -> Option<&'static str> {
     match drive.health["loaded_tape_identity_status"].as_str() {
         None => None,
@@ -5543,6 +5622,8 @@ async fn backup_media_readiness_inner(
             },
         ));
     }
+    let native_continuation =
+        ignored_data_run_id.is_some() && profile.format_version == NATIVE_FORMAT_NAME;
     let mut ready_drives = Vec::new();
     for drive in drives {
         if let Some(reason) = drive_motion_blocker(&drive) {
@@ -5554,6 +5635,15 @@ async fn backup_media_readiness_inner(
                 None,
                 reason,
                 action,
+            ));
+        } else if native_continuation && loaded_prepared_cartridge_id(&drive).is_none() {
+            blockers.push(backup_media_blocker(
+                "loaded_tape_preparation_required",
+                "drive",
+                Some(drive.id),
+                None,
+                "Load a prepared scratch tape and wait for TapeScale to read its ID.",
+                "load_tape",
             ));
         } else if let Some(reason) = loaded_tape_identity_blocker(&drive) {
             blockers.push(backup_media_blocker(
@@ -5710,6 +5800,27 @@ async fn backup_media_readiness_inner(
         {
             continue;
         }
+        let cartridge = ready_cartridges
+            .iter()
+            .find(|cartridge| cartridge.id == pair.cartridge_id)
+            .expect("the bounded pair query only returns selected cartridges");
+        if loaded_media_generation(drive).is_none()
+            || loaded_media_generation(drive) != cartridge.media_generation
+        {
+            blockers.push(backup_media_blocker(
+                "loaded_tape_generation_mismatch",
+                "pair",
+                Some(pair.drive_id),
+                Some(pair.cartridge_id),
+                "The drive did not report the expected LTO generation for this tape.",
+                if native_continuation {
+                    "load_tape"
+                } else {
+                    "prepare_tape"
+                },
+            ));
+            continue;
+        }
         if pair.busy {
             blockers.push(backup_media_blocker(
                 "resource_busy",
@@ -5728,14 +5839,14 @@ async fn backup_media_readiness_inner(
                 Some(pair.drive_id),
                 Some(pair.cartridge_id),
                 "this exact drive and tape need the setup test before backup use",
-                "prepare_tape",
+                if native_continuation {
+                    "load_tape"
+                } else {
+                    "prepare_tape"
+                },
             ));
             continue;
         };
-        let cartridge = ready_cartridges
-            .iter()
-            .find(|cartridge| cartridge.id == pair.cartridge_id)
-            .expect("the bounded pair query only returns selected cartridges");
         let required_confirmation = request_id.map(|request_id| {
             format!(
                 "OVERWRITE {} FOR BACKUP {request_id}",
@@ -6086,6 +6197,14 @@ async fn queue_single_tape_data_run_inner(
         Some("the cartridge is not assigned to the backup profile's media pool".to_owned())
     } else if let Some(reason) = drive_motion_blocker(&drive) {
         Some(reason)
+    } else if detected_loaded_cartridge_id(&drive).is_some_and(|id| id != cartridge.id)
+        || loaded_media_generation(&drive).is_none()
+        || loaded_media_generation(&drive) != cartridge.media_generation
+    {
+        Some(
+            "the loaded tape identity or LTO generation does not match the selected cartridge"
+                .to_owned(),
+        )
     } else if let Some(reason) = qualification_cartridge_blocker(&cartridge, None) {
         Some(reason)
     } else if matches!(
@@ -6514,6 +6633,11 @@ pub async fn claim_next_single_tape_data_run(
         || cartridge.media_format != run.expected_media_format
     {
         Some("the registered cartridge metadata changed after queuing".to_owned())
+    } else if detected_loaded_cartridge_id(&drive).is_some_and(|id| id != cartridge.id)
+        || loaded_media_generation(&drive).is_none()
+        || loaded_media_generation(&drive) != cartridge.media_generation
+    {
+        Some("the loaded tape identity or LTO generation changed after queuing".to_owned())
     } else if profile
         .media_pool_id
         .is_some_and(|pool_id| cartridge.pool_id != Some(pool_id))
@@ -6798,6 +6922,15 @@ pub async fn ensure_data_run_media_request(
                 "the continuation tape order is not the next archive volume".to_owned(),
             ));
         }
+        // The native writer has successfully unloaded the previous volume.
+        // A fast swap may never produce an empty-drive observation. Invalidate
+        // its label atomically with publishing the new prompt, even then.
+        if claim.run.format_version == NATIVE_FORMAT_NAME
+            && !clear_data_run_tape_identity(&mut transaction, &claim.run, true).await?
+        {
+            transaction.rollback().await?;
+            return Ok(DataRunMediaRequestResult::FencedOut);
+        }
     } else {
         let exact_retained = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(
@@ -7053,6 +7186,25 @@ pub async fn authorize_data_run_media(
                     .to_owned(),
             ));
         }
+        if run.format_version == NATIVE_FORMAT_NAME
+            && (loaded_prepared_cartridge_id(&drive) != Some(cartridge.id)
+                || loaded_media_generation(&drive).is_none()
+                || loaded_media_generation(&drive) != cartridge.media_generation)
+        {
+            transaction.rollback().await?;
+            return Ok(AuthorizeDataRunMediaResult::Blocked(
+                "load the exact prepared continuation tape and wait for its identity and LTO generation to be read".to_owned(),
+            ));
+        }
+        if matches!(
+            cartridge.health_status.as_str(),
+            "write_in_progress" | "write_unverified"
+        ) {
+            transaction.rollback().await?;
+            return Ok(AuthorizeDataRunMediaResult::Blocked(
+                "the continuation tape has an unverified prior write".to_owned(),
+            ));
+        }
         let profile_pool = sqlx::query_scalar::<_, Option<Uuid>>(
             "SELECT media_pool_id FROM single_tape_data_profiles WHERE id = $1 FOR SHARE",
         )
@@ -7249,8 +7401,12 @@ pub async fn authorize_data_run_media(
             "cartridge_id": cartridge.id,
             "cartridge_label": cartridge.internal_label,
             "destructive": request.phase == "backup_write",
-            "loaded_media_identity_basis": "operator_attestation_and_inventory_binding",
-            "machine_verified_loaded_cartridge": false
+            "loaded_media_identity_basis": if request.phase == "backup_write" && run.format_version == NATIVE_FORMAT_NAME {
+                "native_preparation_header"
+            } else {
+                "operator_attestation_and_inventory_binding"
+            },
+            "machine_verified_loaded_cartridge": request.phase == "backup_write" && run.format_version == NATIVE_FORMAT_NAME
         }),
         "local-api",
     )
@@ -7418,7 +7574,10 @@ pub async fn complete_data_run_media_request(
         transaction.commit().await?;
         return Ok(true);
     }
-    if request.state != "loaded" {
+    // Native v2 completes this request inside the volume readback transaction.
+    if request.state != "loaded"
+        || (request.phase == "backup_write" && claim.run.format_version == NATIVE_FORMAT_NAME)
+    {
         transaction.rollback().await?;
         return Ok(false);
     }
@@ -8107,7 +8266,9 @@ pub async fn mark_data_run_volume_write_started(
     .bind(format!("single_tape_data:{}", claim.run.id))
     .execute(&mut *transaction)
     .await?;
-    if cartridge_updated.rows_affected() != 1 {
+    if cartridge_updated.rows_affected() != 1
+        || !clear_data_run_tape_identity(&mut transaction, &claim.run, false).await?
+    {
         transaction.rollback().await?;
         return Ok(false);
     }
@@ -9631,12 +9792,37 @@ pub async fn mark_native_v2_volume_verified(
         transaction.rollback().await?;
         return Ok(false);
     }
+    // A loaded request occupies the one open slot for this run. Release it
+    // atomically with physical readback so a third tape can be requested and
+    // a final continuation cannot be marked cancelled by terminal cleanup.
+    let media_request_id = if evidence.volume_order > 1 {
+        let completed = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE single_tape_data_media_requests
+                SET state = 'completed', completed_at = now()
+              WHERE single_tape_data_run_id = $1 AND volume_order = $2
+                AND authorized_cartridge_id = $3 AND phase = 'backup_write'
+                AND state = 'loaded' RETURNING id",
+        )
+        .bind(claim.run.id)
+        .bind(evidence.volume_order)
+        .bind(volume.cartridge_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if completed.is_none() {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        completed
+    } else {
+        None
+    };
     append_single_tape_data_event(
         &mut transaction,
         claim.run.id,
         claim.run.correlation_id,
         "media_verified",
         json!({
+            "media_request_id": media_request_id,
             "native_layout_version": 2,
             "archive_id": claim.run.archive_id,
             "archive_volume_id": evidence.archive_volume_id,

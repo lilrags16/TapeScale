@@ -2,6 +2,7 @@
 
 mod native;
 mod native_v2;
+mod spool_release;
 
 use std::{
     fs,
@@ -796,6 +797,9 @@ pub async fn process_single_tape_data_runs(
     worker_id: Uuid,
     cancellation: &CancellationToken,
 ) -> Result<()> {
+    if !cancellation.is_cancelled() {
+        spool_release::process(pool, &config.native_spool_dir).await?;
+    }
     let expired = store::recover_expired_single_tape_data_runs(pool).await?;
     if expired > 0 {
         warn!(
@@ -876,6 +880,22 @@ async fn execute_claimed(
 
     if claim.run.archive_codec == "dar" {
         if claim.run.format_version == crate::native_archive::NATIVE_ROLLING_FORMAT_NAME {
+            if let Err(failure) = native_v2::validate_density(
+                before_observation.loaded_media_generation,
+                claim.run.expected_media_generation,
+            ) {
+                finish(
+                    pool,
+                    claim,
+                    store::SingleTapeDataTerminalState::Blocked,
+                    json!({
+                        "detail": failure.detail, "command_dispatched": false,
+                        "position_uncertain": false, "before": before_observation.health()
+                    }),
+                )
+                .await?;
+                return Ok(());
+            }
             return native_v2::execute_claimed(pool, sas_config, config, claim, cancellation).await;
         }
         return native::execute_claimed(pool, sas_config, config, claim, cancellation).await;

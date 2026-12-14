@@ -1,6 +1,6 @@
 # Qualification and acceptance ledger
 
-This ledger separates implemented behavior from evidence collected on physical tape hardware. It applies to TapeScale `0.2.0-alpha.11` and TapeScale Native v2; Native v1 is recovery-compatible history.
+This ledger separates implemented behavior from evidence collected on physical tape hardware. It applies to TapeScale `0.2.0-alpha.12` and TapeScale Native v2; Native v1 is recovery-compatible history.
 
 ## Status vocabulary
 
@@ -31,7 +31,7 @@ Bacula is retired from the runtime. Earlier failed Bacula rows remain audit hist
 | AT-07 | File content and metadata round trip | Implemented/Simulated | Not run | Run representative POSIX/NFSv4 ACL, xattr, sparse, link, unusual-name, unreadable, and metadata-only fixtures on TrueNAS. |
 | AT-08 | Native dataset reconstruction | Not implemented | Not run | Native ZFS send/receive is outside this alpha. |
 | AT-09 | Zvol coverage | Not implemented | Not run | Add and qualify an explicit native-stream representation. |
-| AT-10 | Exact recovery point | Implemented for full archive | Not run | Web-operated and selected-path restore remain open; the independent CLI restores a complete archive. |
+| AT-10 | Exact recovery point | Implemented | Not run | Exercise full and selected Native v2 recovery on physical media and compare the output. |
 | AT-11 | Object/archive larger than one cartridge | Implemented/Simulated | Not run | Prove physical spanning. Native v2 rolls independent packs through bounded disk and keeps each pack/slice allocation boundary whole. |
 | AT-12 | Cancellation and process/host failure | Partial/Simulated | Not run | Exercise every boundary before and after media write, including lease loss, reset, restart, and power failure. |
 | AT-13 | Wrong/unknown media and device loss | Implemented/Simulated | Not run | Prove native preparation UUID and archive header rejection on real wrong, missing, reset, foreign, protected, and unreadable media. |
@@ -78,7 +78,7 @@ Native metadata and every archive pack are committed and every completed volume 
 
 **Alpha implementation; not passed.**
 
-One attended standalone SAS drive, manual Full backups, bounded rolling spool, ordered continuation, immediate readback, final archive-set sealing, retention evidence, and weekly Full scheduling exist. Mid-volume restart/resume is not implemented: partial media is quarantined and a retry creates a new set. Authentication/RBAC, encryption, changers, incrementals, native ZFS streams, automated snapshot lifecycle, web restore, monitoring, and production operations remain open.
+One attended standalone SAS drive, manual Full backups, bounded rolling spool, ordered continuation, immediate readback, final archive-set sealing, retention evidence, and weekly Full scheduling exist. Mid-volume restart/resume is not implemented: partial media is quarantined and a retry creates a new set. Authentication/RBAC, encryption, changers, incrementals, native ZFS streams, automated snapshot lifecycle, monitoring, and production operations remain open.
 
 ### G4 — Compatibility claims
 

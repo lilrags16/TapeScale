@@ -182,7 +182,10 @@ impl Drop for BlockingDiscoveryCancellation {
 
 impl ReadyNativePacks {
     fn push(&mut self, pack: StagedPack) -> Result<(), ExerciseFailure> {
-        let physical_bytes = staged_pack_physical_bytes(&pack)?;
+        // Count the inclusion list as well. The producer is parked while
+        // draining, so waiting for additional space here would deadlock it.
+        let physical_bytes =
+            staged_pack_physical_bytes(&pack)?.max(spool_usage(&pack.directory)?.0);
         self.physical_bytes = self
             .physical_bytes
             .checked_add(physical_bytes)
@@ -271,6 +274,25 @@ async fn refill_ready_queue(
     Ok(())
 }
 
+// A blocking tape syscall outlives a dropped JoinHandle. Keep polling the
+// operation after requesting cancellation so its reader/writer owns the device
+// through close. Never start a rewind or publish a terminal state in parallel.
+async fn supervise_operation<T>(
+    operation: impl std::future::Future<Output = Result<T, ExerciseFailure>>,
+    heartbeat: impl std::future::Future<Output = ExerciseFailure>,
+    token: &CancellationToken,
+) -> Result<T, ExerciseFailure> {
+    tokio::pin!(operation);
+    tokio::select! {
+        outcome = &mut operation => outcome,
+        error = heartbeat => {
+            token.cancel();
+            let _ = operation.await;
+            Err(error)
+        }
+    }
+}
+
 pub(super) async fn execute_claimed(
     pool: &PgPool,
     sas_config: &SasDiscoveryConfig,
@@ -280,6 +302,19 @@ pub(super) async fn execute_claimed(
 ) -> Result<()> {
     let evidence_directory = config.evidence_root.join(claim.run.id.to_string());
     let stage_directory = config.native_spool_dir.join(claim.run.id.to_string());
+    // Never remove an existing directory when exclusive creation fails.
+    if let Err(error) = prepare_spool_root(config, &stage_directory) {
+        finish(
+            pool,
+            claim,
+            store::SingleTapeDataTerminalState::Blocked,
+            json!({
+                "detail": error.detail, "command_dispatched": false, "position_uncertain": false
+            }),
+        )
+        .await?;
+        return Ok(());
+    }
     let mut tape_touched = false;
     let mut media_write_started = false;
     // The writer performs several long CPU- and disk-bound phases before the
@@ -300,28 +335,41 @@ pub(super) async fn execute_claimed(
             &mut tape_touched,
             &mut media_write_started,
         );
-        tokio::pin!(operation);
-        let mut lease_heartbeat = tokio::time::interval(LIVE_SAMPLE_INTERVAL);
-        lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                result = &mut operation => break result,
-                _ = lease_heartbeat.tick() => {
-                    if let Err(error) = renew_claim(
-                        pool,
-                        claim,
-                        "during Native v2 archive preparation and streaming",
-                    ).await {
-                        operation_cancellation.cancel();
-                        break Err(error);
-                    }
+        let heartbeat = async {
+            let mut timer = tokio::time::interval(LIVE_SAMPLE_INTERVAL);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                timer.tick().await;
+                if let Err(error) = renew_claim(
+                    pool,
+                    claim,
+                    "during Native v2 archive preparation and streaming",
+                )
+                .await
+                {
+                    break error;
                 }
             }
-        }
+        };
+        supervise_operation(operation, heartbeat, &operation_cancellation).await
     };
     operation_cancellation.cancel();
     let cleanup = if tape_touched {
-        cleanup_drive(pool, sas_config, claim).await
+        if matches!(
+            store::renew_single_tape_data_run_leases(pool, claim).await,
+            Ok(true)
+        ) {
+            cleanup_drive(pool, sas_config, claim).await
+        } else {
+            (
+                false,
+                json!({
+                    "action":"none",
+                    "detail":"Rewind skipped because exclusive ownership of the drive could not be confirmed",
+                    "position_uncertain":true
+                }),
+            )
+        }
     } else {
         (
             true,
@@ -379,7 +427,7 @@ pub(super) async fn execute_claimed(
                 "cleanup": cleanup.1,
                 "archive_codec": "dar",
                 "format_version": NATIVE_ROLLING_FORMAT_NAME,
-                "spool_retained": tape_touched.then_some(stage_directory.clone())
+                "spool_retained": media_write_started.then_some(stage_directory.clone())
             });
             if media_write_started {
                 finish_or_quarantine(pool, claim, terminal, result).await
@@ -431,32 +479,19 @@ async fn produce_native_v2_packs(
                 ));
             }
         }
-        // Reserve room for the worst permitted in-progress pack before DAR is
-        // launched. The consumer reclaims complete packs after each durable
-        // tape-file close; the next permitted batch begins while tape remains
-        // parked at that safe filemark boundary.
-        loop {
-            let usage = spool_usage(&stage_directory)?;
-            if usage
-                .0
-                .checked_add(sizing.maximum_bytes)
-                .is_some_and(|reserved| reserved <= spool.high_water_bytes)
-            {
-                break;
-            }
-            tokio::select! {
-                _ = cancellation.cancelled() => {
-                    return Err(ExerciseFailure::cancelled(
-                        "Native v2 pack production was cancelled while waiting for spool capacity",
-                    ));
-                }
-                _ = sender.closed() => {
-                    return Err(ExerciseFailure::interrupted(
-                        "the Native v2 tape consumer stopped before pack production completed",
-                    ));
-                }
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            }
+        // This is the only active producer. The consumer is waiting for this
+        // pack, so nobody can concurrently drain space to unblock a wait.
+        let used = spool_usage(&stage_directory)?.0;
+        let free = statvfs(&stage_directory)
+            .map(|v| v.f_bavail.saturating_mul(v.f_frsize))
+            .map_err(|e| ExerciseFailure::blocked(format!("Could not check spool space: {e}")))?;
+        if used.saturating_add(sizing.maximum_bytes) > spool.high_water_bytes
+            || free.saturating_sub(config.native_spool_reserve_bytes) < plan.estimated_bytes
+        {
+            return Err(ExerciseFailure::blocked(format!(
+                "Spool space changed before pack {}. It needs approximately {} bytes plus the reserve. Only {} bytes are free.",
+                plan.pack_ordinal, plan.estimated_bytes, free
+            )));
         }
 
         let staged = stage_one_pack(
@@ -543,7 +578,8 @@ async fn perform_native_v2_backup(
             "the worker could not prove the selected source is mounted read-only: {error}"
         ))
     })?;
-    prepare_spool_root(config, stage_directory)?;
+    // Check before hashing the source and resample after inventory.
+    let preflight = configured_spool_window(config)?;
 
     transition(
         pool,
@@ -551,6 +587,8 @@ async fn perform_native_v2_backup(
         store::SingleTapeDataPhase::Inventorying,
         json!({
             "detail": "hashing the immutable snapshot and planning bounded Native v2 packs",
+            "spool_high_water_bytes": preflight.high_water_bytes,
+            "spool_ready_bytes": preflight.ready_bytes,
             "archive_codec": "dar",
             "format_version": NATIVE_ROLLING_FORMAT_NAME,
             "tape_write_started": false
@@ -581,19 +619,7 @@ async fn perform_native_v2_backup(
     }
 
     let spool = configured_spool_window(config)?;
-    let sizing = effective_pack_sizing(config, claim, &source_manifest)?;
-    if spool.high_water_bytes
-        < spool
-            .ready_bytes
-            .checked_add(sizing.maximum_bytes)
-            .ok_or_else(|| ExerciseFailure::blocked("Native v2 pack window overflowed"))?
-    {
-        return Err(ExerciseFailure::blocked(format!(
-            "the configured Native v2 spool high-water mark ({}) cannot hold the ready reserve plus one maximum in-progress pack ({})",
-            spool.high_water_bytes,
-            spool.ready_bytes.saturating_add(sizing.maximum_bytes)
-        )));
-    }
+    let sizing = effective_pack_sizing(config, claim, &source_manifest, spool)?;
     let inputs = manifest
         .entries
         .iter()
@@ -755,6 +781,15 @@ async fn perform_native_v2_backup(
                     cancellation,
                 )
                 .await?;
+                // The replacement cartridge may be smaller than tape one.
+                // Check this actual pack before opening the volume erases
+                // its preparation record or commits a write boundary.
+                let capacity_bytes = capacity_for_first_pack(
+                    record.expected_media_generation,
+                    record.expected_media_format.as_deref(),
+                    source_manifest.size_bytes,
+                    pack_physical_bytes,
+                )?;
                 current_volume = Some(
                     open_volume(
                         pool,
@@ -764,6 +799,7 @@ async fn perform_native_v2_backup(
                         cancellation,
                         &source_manifest,
                         record,
+                        capacity_bytes,
                         completed_volumes.last(),
                         tape_touched,
                         media_write_started,
@@ -782,17 +818,6 @@ async fn perform_native_v2_backup(
             });
             if fits {
                 break;
-            }
-            if current_volume
-                .as_ref()
-                .is_some_and(|volume| volume.packs.is_empty())
-            {
-                return Err(ExerciseFailure::blocked(format!(
-                    "Native v2 pack {} needs {} physical bytes and cannot fit the conservative payload capacity of archive volume {}",
-                    staged.plan.pack_ordinal,
-                    pack_physical_bytes,
-                    current_volume.as_ref().expect("volume exists").record.volume_order
-                )));
             }
             if !claim.run.spanning_enabled {
                 return Err(ExerciseFailure::blocked(
@@ -826,6 +851,9 @@ async fn perform_native_v2_backup(
                     sas_command_error_detail(&error)
                 ))
             })?;
+            // Cancellation during the swap must never rewind a replacement
+            // cartridge that this worker has not begun writing.
+            *tape_touched = false;
         }
 
         let descriptor = write_staged_pack(
@@ -1041,28 +1069,48 @@ fn configured_spool_window(config: &Config) -> Result<SpoolWindow, ExerciseFailu
         ))
     })?;
     let available = status.f_bavail.saturating_mul(status.f_frsize);
-    let required = config
-        .native_spool_high_water_bytes
-        .checked_add(config.native_spool_reserve_bytes)
-        .ok_or_else(|| ExerciseFailure::blocked("Native v2 spool capacity overflowed"))?;
-    if available < required {
+    adapt_window(
+        available,
+        config.native_spool_reserve_bytes,
+        config.native_spool_high_water_bytes,
+        config.native_spool_ready_bytes,
+        config.native_spool_low_water_bytes,
+    )
+}
+
+fn adapt_window(
+    available: u64,
+    reserve: u64,
+    high: u64,
+    ready: u64,
+    low: u64,
+) -> Result<SpoolWindow, ExerciseFailure> {
+    const GIB: u64 = 1 << 30;
+    let capacity_bytes = available.saturating_sub(reserve);
+    let high_water_bytes = high.min(capacity_bytes);
+    // Leave space for a 1 GiB batch and a larger allocation group even on
+    // small disks. Preserve custom watermarks when the full window fits.
+    if high_water_bytes < 4 * GIB {
         return Err(ExerciseFailure::blocked(format!(
-            "the Native v2 rolling spool needs {} available bytes for its configured high-water mark plus reserve, but only {available} bytes are currently available",
-            required
+            "Spool has {:.1} GiB free. It needs {:.1} GiB total for a 4 GiB working window plus the configured reserve.",
+            available as f64 / GIB as f64, 4.0 + reserve as f64 / GIB as f64
         )));
     }
-    if config.native_spool_low_water_bytes == 0
-        || config.native_spool_low_water_bytes >= config.native_spool_high_water_bytes
-    {
-        return Err(ExerciseFailure::blocked(
-            "Native v2 spool watermarks are invalid",
-        ));
-    }
+    let ready_bytes = if high_water_bytes == high {
+        ready
+    } else {
+        ready.min(high_water_bytes / 4)
+    };
+    let low_water_bytes = if ready_bytes == ready {
+        low
+    } else {
+        low.min(ready_bytes / 2)
+    };
     Ok(SpoolWindow {
-        capacity_bytes: available.saturating_sub(config.native_spool_reserve_bytes),
-        low_water_bytes: config.native_spool_low_water_bytes,
-        ready_bytes: config.native_spool_ready_bytes,
-        high_water_bytes: config.native_spool_high_water_bytes,
+        capacity_bytes,
+        high_water_bytes,
+        ready_bytes,
+        low_water_bytes,
     })
 }
 
@@ -1070,13 +1118,17 @@ fn effective_pack_sizing(
     config: &Config,
     claim: &store::ClaimedSingleTapeDataRun,
     manifest: &ManifestArtifactSummary,
+    spool: SpoolWindow,
 ) -> Result<DarPackSizing, ExerciseFailure> {
     let per_volume = volume_payload_capacity(
         claim.run.expected_media_generation,
         claim.run.expected_media_format.as_deref(),
         manifest.size_bytes,
     )?;
-    let target = config.native_pack_target_bytes.min(per_volume);
+    let target = config
+        .native_pack_target_bytes
+        .min(per_volume)
+        .min(spool.ready_bytes);
     if target < MIN_NATIVE_PACK_TARGET_BYTES {
         return Err(ExerciseFailure::blocked(format!(
             "the selected tape leaves only {per_volume} bytes for Native v2 packs, below the minimum supported pack target of {MIN_NATIVE_PACK_TARGET_BYTES} bytes"
@@ -1084,6 +1136,7 @@ fn effective_pack_sizing(
     }
     let maximum = config
         .native_pack_maximum_bytes
+        .min(spool.high_water_bytes - spool.ready_bytes)
         .min(MAX_NATIVE_PACK_TARGET_BYTES)
         .min(per_volume);
     DarPackSizing::new(target, maximum).map_err(|error| ExerciseFailure::blocked(error.to_string()))
@@ -1105,6 +1158,21 @@ fn volume_payload_capacity(
         .ok_or_else(|| ExerciseFailure::blocked("Native v2 metadata reserve overflowed"))?;
     conservative_usable_tape_bytes(native_capacity, repeated_metadata)
         .map_err(|error| ExerciseFailure::blocked(error.to_string()))
+}
+
+fn capacity_for_first_pack(
+    media_generation: Option<i16>,
+    media_format: Option<&str>,
+    source_manifest_bytes: u64,
+    first_pack_bytes: u64,
+) -> Result<u64, ExerciseFailure> {
+    let capacity = volume_payload_capacity(media_generation, media_format, source_manifest_bytes)?;
+    if first_pack_bytes > capacity {
+        return Err(ExerciseFailure::blocked(format!(
+            "The next pack needs {first_pack_bytes} bytes. The loaded tape can hold {capacity} bytes after reserves. No data was written to this cartridge."
+        )));
+    }
+    Ok(capacity)
 }
 
 fn spool_usage(root: &Path) -> Result<(u64, u64), ExerciseFailure> {
@@ -1354,7 +1422,7 @@ async fn stage_one_pack(
         &pack_directory,
         &inclusion_path,
         plan.pack_ordinal,
-        config.native_slice_bytes,
+        config.native_slice_bytes.min(sizing.target_bytes),
         compression,
         config.native_compression_threads,
     )
@@ -1922,6 +1990,12 @@ async fn write_tape_file(
     spool: SpoolWindow,
     engine_state: &'static str,
 ) -> Result<(), ExerciseFailure> {
+    renew_claim(pool, claim, "before starting a Native v2 tape file").await?;
+    if cancellation.is_cancelled() {
+        return Err(ExerciseFailure::interrupted(
+            "stopped before the next tape file",
+        ));
+    }
     let expected = match &payload {
         TapePayload::Bytes(bytes) => bytes.len() as u64,
         TapePayload::Path(path) => fs::metadata(path)
@@ -2041,7 +2115,7 @@ async fn write_tape_file(
     if let Some(error) = stalled_failure {
         return Err(error);
     }
-    if cancellation_seen {
+    if cancellation_seen || cancellation.is_cancelled() {
         return Err(ExerciseFailure::interrupted(
             "worker shutdown was honored after completing the current Native v2 tape file",
         ));
@@ -2101,7 +2175,10 @@ async fn revalidate_volume_before_write(
             "the selected drive or loaded tape changed before the Native v2 write: {reason}"
         )));
     }
-    validate_loaded_media_generation(observation, record)?;
+    validate_density(
+        observation.loaded_media_generation,
+        record.expected_media_generation,
+    )?;
 
     // This reads TapeScale's preparation identity from the physical medium;
     // the UUID, rather than an operator acknowledgement, proves which tape is
@@ -2131,7 +2208,10 @@ async fn revalidate_volume_before_write(
             "the selected drive or loaded tape changed during loaded-tape verification: {reason}"
         )));
     }
-    validate_loaded_media_generation(observation, record)?;
+    validate_density(
+        observation.loaded_media_generation,
+        record.expected_media_generation,
+    )?;
     if observation.at_bot != Some(true) || observation.position_lost == Some(true) {
         return Err(ExerciseFailure::blocked(
             "loaded-tape verification did not leave the exact selected tape at a known beginning-of-tape position",
@@ -2145,16 +2225,16 @@ async fn revalidate_volume_before_write(
     .await
 }
 
-fn validate_loaded_media_generation(
-    observation: &crate::device::SasDriveObservation,
-    record: &store::DataRunVolumeRecord,
+pub(super) fn validate_density(
+    observed: Option<i16>,
+    expected: Option<i16>,
 ) -> Result<(), ExerciseFailure> {
-    let expected = record.expected_media_generation.ok_or_else(|| {
+    let expected = expected.ok_or_else(|| {
         ExerciseFailure::blocked(
             "the assigned cartridge has no recorded LTO generation; prepare the loaded tape again",
         )
     })?;
-    let observed = observation.loaded_media_generation.ok_or_else(|| {
+    let observed = observed.ok_or_else(|| {
         ExerciseFailure::blocked(
             "the loaded tape did not report a recognized LTO generation immediately before writing; TapeScale will not guess its capacity",
         )
@@ -2176,6 +2256,7 @@ async fn open_volume(
     cancellation: &CancellationToken,
     source_manifest: &ManifestArtifactSummary,
     record: store::DataRunVolumeRecord,
+    capacity_bytes: u64,
     previous: Option<&CompletedVolume>,
     tape_touched: &mut bool,
     media_write_started: &mut bool,
@@ -2294,11 +2375,7 @@ async fn open_volume(
     .await?;
 
     Ok(OpenVolume {
-        capacity_bytes: volume_payload_capacity(
-            record.expected_media_generation,
-            record.expected_media_format.as_deref(),
-            source_manifest.size_bytes,
-        )?,
+        capacity_bytes,
         record,
         archive_volume_id,
         previous_archive_volume_id: previous.map(|value| value.archive_volume_id),
@@ -2842,6 +2919,9 @@ async fn verify_physical_volume(
     pack_total: u64,
 ) -> Result<(), ExerciseFailure> {
     renew_claim(pool, claim, "before Native v2 physical-media readback").await?;
+    if cancellation.is_cancelled() {
+        return Err(ExerciseFailure::interrupted("stopped before tape readback"));
+    }
     let total_readback_bytes = u64::try_from(volume.header_bytes.len())
         .ok()
         .and_then(|value| value.checked_add(source_manifest.size_bytes))
@@ -2877,12 +2957,21 @@ async fn verify_physical_volume(
     let task_progress = Arc::clone(&read_progress);
     let current_file = Arc::new(Mutex::new(Some("Native v2 volume header".to_owned())));
     let task_current_file = Arc::clone(&current_file);
+    let stop_readback = cancellation.child_token();
+    let reader_stop = stop_readback.clone();
     let mut readback = tokio::task::spawn_blocking(move || -> Result<(), NativeArchiveError> {
-        let set_current = |name: String| {
+        let set_current = |name: String| -> Result<(), NativeArchiveError> {
+            // Respect cancellation at the next complete filemark. Dropping
+            // the async supervisor must never race a reader with rewind.
+            if reader_stop.is_cancelled() {
+                return Err(NativeArchiveError::Cancelled);
+            }
             if let Ok(mut current) = task_current_file.lock() {
                 *current = Some(name);
             }
+            Ok(())
         };
+        set_current("Native v2 volume header".to_owned())?;
         let mut tape = open_tape_reader(&device)?;
         let physical_header = read_tape_file_with_progress(
             &mut tape,
@@ -2896,9 +2985,9 @@ async fn verify_physical_volume(
         {
             return Err(NativeArchiveError::Invalid(
                 "Native v2 volume header readback mismatch".to_owned(),
-            ));
+            ))?;
         }
-        set_current("source-manifest.json".to_owned());
+        set_current("source-manifest.json".to_owned())?;
         if read_and_hash_tape_file_with_progress(&mut tape, manifest_bytes, task_progress.as_ref())?
             != expected_manifest_sha256
         {
@@ -2910,7 +2999,7 @@ async fn verify_physical_volume(
             set_current(format!(
                 "pack {:08} descriptor",
                 pack.descriptor.pack_ordinal
-            ));
+            ))?;
             let physical_descriptor = read_tape_file_with_progress(
                 &mut tape,
                 NATIVE_METADATA_READ_LIMIT,
@@ -2929,7 +3018,7 @@ async fn verify_physical_volume(
             set_current(format!(
                 "pack {:08} catalog.1.dar",
                 pack.descriptor.pack_ordinal
-            ));
+            ))?;
             let physical_catalog = read_and_hash_bounded_tape_file_with_progress(
                 &mut tape,
                 pack.catalog_bytes,
@@ -2948,7 +3037,7 @@ async fn verify_physical_volume(
                 set_current(format!(
                     "pack {:08} {}",
                     pack.descriptor.pack_ordinal, expected_slice.display_name
-                ));
+                ))?;
                 let physical = read_and_hash_bounded_tape_file_with_progress(
                     &mut tape,
                     pack.descriptor.encoded_bytes,
@@ -2981,7 +3070,7 @@ async fn verify_physical_volume(
                 )));
             }
         }
-        set_current("Native v2 volume index".to_owned());
+        set_current("Native v2 volume index".to_owned())?;
         let physical_index = read_tape_file_with_progress(
             &mut tape,
             NATIVE_METADATA_READ_LIMIT,
@@ -2999,7 +3088,7 @@ async fn verify_physical_volume(
         if let (Some(expected), Some(expected_bytes)) =
             (seal_expected.as_ref(), seal_expected_bytes.as_ref())
         {
-            set_current("Native v2 archive-set seal".to_owned());
+            set_current("Native v2 archive-set seal".to_owned())?;
             let physical_seal = read_tape_file_with_progress(
                 &mut tape,
                 NATIVE_METADATA_READ_LIMIT,
@@ -3015,7 +3104,7 @@ async fn verify_physical_volume(
                 ));
             }
         }
-        set_current("Native v2 volume trailer".to_owned());
+        set_current("Native v2 volume trailer".to_owned())?;
         let physical_trailer = read_tape_file_with_progress(
             &mut tape,
             NATIVE_METADATA_READ_LIMIT,
@@ -3052,9 +3141,13 @@ async fn verify_physical_volume(
     loop {
         tokio::select! {
             result = &mut readback => {
-                result
-                    .map_err(|error| ExerciseFailure::failed(format!("Native v2 tape reader failed: {error}")))?
-                    .map_err(|error| ExerciseFailure::failed(error.to_string()))?;
+                let outcome = result
+                    .map_err(|error| ExerciseFailure::failed(format!("Native v2 tape reader failed: {error}")))?;
+                match outcome {
+                    Ok(()) => (),
+                    Err(NativeArchiveError::Cancelled) => cancellation_seen = true,
+                    Err(error) => return Err(ExerciseFailure::failed(error.to_string())),
+                }
                 break;
             }
             () = cancellation.cancelled(), if !cancellation_seen => {
@@ -3065,6 +3158,7 @@ async fn verify_physical_volume(
                     continue;
                 }
                 if let Err(error) = renew_claim(pool, claim, "during Native v2 physical-media readback").await {
+                    stop_readback.cancel();
                     deferred_failure = Some(error);
                     continue;
                 }
@@ -3092,6 +3186,7 @@ async fn verify_physical_volume(
                 }
                 let idle = now.saturating_duration_since(last_movement);
                 if idle >= config.transfer_stall_timeout && stalled_failure.is_none() {
+                    stop_readback.cancel();
                     stalled_failure = Some(ExerciseFailure::failed(
                         "Native v2 physical readback made no progress before the transfer-stall deadline; the tape reader was allowed to close safely",
                     ));
@@ -3131,7 +3226,7 @@ async fn verify_physical_volume(
     }
     if cancellation_seen {
         return Err(ExerciseFailure::interrupted(
-            "worker shutdown was honored after completing Native v2 volume readback",
+            "Stopped Native v2 readback at a tape-file boundary",
         ));
     }
     let usage =
@@ -3392,6 +3487,32 @@ mod tests {
         },
     };
 
+    #[tokio::test]
+    async fn lease_loss_waits_for_blocking_io_before_cleanup() {
+        let token = super::CancellationToken::new();
+        let closed = AtomicBool::new(false);
+        let (started, writing) = tokio::sync::oneshot::channel();
+        let operation = async {
+            let cancelled = token.clone();
+            let writer = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                while !cancelled.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            writer.await.unwrap();
+            closed.store(true, Ordering::Release);
+            Ok(())
+        };
+        let failure = async {
+            writing.await.unwrap();
+            super::ExerciseFailure::interrupted("lease expired")
+        };
+        let result = super::supervise_operation(operation, failure, &token).await;
+        assert_eq!(result.unwrap_err().detail, "lease expired");
+        assert!(closed.load(Ordering::Acquire));
+    }
+
     #[test]
     fn dar_progress_is_source_relative() {
         let root = Path::new("/source/tank/.zfs/snapshot/daily");
@@ -3419,6 +3540,48 @@ mod tests {
         assert!(!cancelled.load(Ordering::Acquire));
         drop(guard);
         assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn observed_capacity_is_required_before_inventory_and_dispatch() {
+        assert!(super::validate_density(None, Some(6)).is_err());
+        let conflict = super::validate_density(Some(5), Some(6)).unwrap_err();
+        assert!(conflict.detail.contains("LTO-5") && conflict.detail.contains("LTO-6"));
+        assert!(super::validate_density(Some(5), Some(5)).is_ok());
+    }
+
+    #[test]
+    fn spool_scales_down_with_free_space_and_respects_the_reserve() {
+        let gib = 1u64 << 30;
+        let window =
+            |free| super::adapt_window(free * gib, 8 * gib, 512 * gib, 128 * gib, 32 * gib);
+        assert!(window(11u64).is_err());
+        let small = window(12).unwrap();
+        assert_eq!(small.high_water_bytes, 4 * gib);
+        assert_eq!(small.ready_bytes, gib);
+        assert_eq!(small.low_water_bytes, gib / 2);
+        let sizing = DarPackSizing::new(gib, 3 * gib).unwrap();
+        assert_eq!(ready_queue_resume_bytes(small, sizing).unwrap(), gib);
+        let partial = window(428).unwrap();
+        assert_eq!(partial.ready_bytes, 105 * gib);
+        assert_eq!(partial.high_water_bytes, 420 * gib);
+        let normal = window(900).unwrap();
+        assert_eq!(normal.high_water_bytes, 512 * gib);
+        assert_eq!(normal.ready_bytes, 128 * gib);
+        assert_eq!(normal.low_water_bytes, 32 * gib);
+    }
+
+    #[test]
+    fn smaller_continuation_must_fit_the_pending_pack_before_open() {
+        let bytes = super::volume_payload_capacity(Some(5), Some("LTO-5"), 4096).unwrap();
+        let check =
+            |generation, pack| super::capacity_for_first_pack(Some(generation), None, 4096, pack);
+        assert_eq!(check(5, bytes).unwrap(), bytes);
+        assert!(check(6, bytes + 1).is_ok());
+        let failure = check(5, bytes + 1).unwrap_err();
+        assert!(failure
+            .detail
+            .contains("No data was written to this cartridge"));
     }
 
     #[test]

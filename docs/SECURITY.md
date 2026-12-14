@@ -1,6 +1,6 @@
 # Security model
 
-TapeScale `0.2.0-alpha.11` is an attended, non-production release. The alpha web application has no accounts, authorization, or TLS termination. Anyone who can reach its HTTP port can inspect filenames and attempt to initiate the exposed workflows. Deploy it only on an isolated trusted network behind host-level access controls, and never load retained or unknown media while destructive features are enabled.
+TapeScale `0.2.0-alpha.12` is an attended, non-production release. The alpha web application has no accounts, authorization, or TLS termination. Anyone who can reach its HTTP port can inspect filenames and attempt to initiate the exposed workflows. Deploy it only on an isolated trusted network behind host-level access controls, and never load retained or unknown media while destructive features are enabled.
 
 ## Authority boundaries
 
@@ -104,7 +104,7 @@ The API bounds request bodies, pages, evidence values, manifest browsing, and co
 - no encrypted archive or authenticated metadata signature;
 - no production-qualified drive/media/metadata matrix;
 - no changer support or unattended media selection;
-- in-console native restore is pending;
+- any operator with web access can request a Native v2 restore into the isolated restore dataset.
 - no automatic secure deletion of captured recovery plaintext;
 - no mid-volume writer restart/resume; an interrupted partial member is quarantined and a retry creates a new archive set;
 - legacy Bacula source modules remain for historical audit compatibility, but the 0.2 runtime neither packages nor uses Bacula for native backup or recovery.

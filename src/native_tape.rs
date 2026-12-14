@@ -306,9 +306,6 @@ impl NativeTapeConfig {
             tokio::task::spawn_blocking(move || read_first_tape_file(&device_owned, &cancel)).await;
         let bytes = match bytes {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(NativeTapeError::Failed(detail))) if is_unformatted_read_detail(&detail) => {
-                Vec::new()
-            }
             Ok(Err(error)) => return identity_error(error),
             Err(error) => {
                 return identity_error(NativeTapeError::Failed(format!(
@@ -540,7 +537,8 @@ fn write_test_files(
         device_file
             .flush()
             .map_err(|error| io_failure("flush native qualification tape file", error))?;
-        drop(device_file); // closing /dev/nstN commits exactly one tape file mark
+        nix::unistd::close(device_file)
+            .map_err(|error| io_failure("close qualification filemark", error.into()))?;
         evidence.push(TestFileEvidence {
             file_number,
             records: TEST_RECORDS_PER_FILE,
@@ -670,6 +668,8 @@ fn write_bytes_file(
     device_file
         .flush()
         .map_err(|error| io_failure("flush native tape metadata", error))?;
+    nix::unistd::close(device_file)
+        .map_err(|error| io_failure("close metadata filemark", error.into()))?;
     Ok(())
 }
 
@@ -687,9 +687,16 @@ fn read_first_tape_file(
                 "native identity probe was cancelled during read".to_owned(),
             ));
         }
-        let read = device_file
-            .read(&mut buffer)
-            .map_err(|error| io_failure("read native tape identity", error))?;
+        let read = match device_file.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error)
+                if result.is_empty()
+                    && error.raw_os_error() == Some(nix::errno::Errno::ENODATA as i32) =>
+            {
+                break
+            }
+            Err(error) => return Err(io_failure("read native tape identity", error)),
+        };
         if read == 0 {
             break;
         }
@@ -715,13 +722,6 @@ fn map_tool_error(error: ToolError) -> NativeTapeError {
 
 fn io_failure(context: &str, error: io::Error) -> NativeTapeError {
     NativeTapeError::Failed(format!("{context}: {error}"))
-}
-
-fn is_unformatted_read_detail(detail: &str) -> bool {
-    let lowercase = detail.to_ascii_lowercase();
-    lowercase.contains("input/output error")
-        || lowercase.contains("no data available")
-        || lowercase.contains("end of file")
 }
 
 #[derive(Debug)]

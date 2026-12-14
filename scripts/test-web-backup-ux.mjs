@@ -14,13 +14,145 @@ function section(start, end) {
   return app.slice(from, to);
 }
 
+// Run the real console helpers together without installing navigation handlers
+// or starting the startup API requests.
+function nativeConsole(fetch) {
+  const setup = section("  const API =", '  document.addEventListener("click"');
+  return Function("document", "fetch", '"use strict";\n' + setup + '\n' +
+    'render = () => {}; toast = () => {}; scheduleNativeRestorePoll = () => {};\n' +
+    'return { state, exactQualificationRun, tapeInitializeMedia, tapeInitializeDriveBlocker, ' +
+    'snapshotSuggestion, sourceSnapshotScope, sourceBrowserShortcuts, backupReadinessRemediation, ' +
+    'nativeRestoreSupported, renderNativeRestoreRun, renderNativeRestoreHistory, submitNativeRestore, renderRecoveryPointDossier };'
+  )({ querySelector: () => ({}) }, fetch);
+}
+
+test("a prior preparation pass cannot short circuit a fresh preparation after a write or cartridge change", () => {
+  const ui = nativeConsole();
+  const current = new Date().toISOString();
+  const drive = {
+    id: "drive", stable_id: "SAS", expected_path: "/dev/nst0", observed_path: "/dev/nst0",
+    last_observed_at: current, reconciled: true,
+    health: {
+      present: true, accessible: true, ready: true, identity_verified: true,
+      immediate_mode: false, in_flight: 0, medium_loaded: true, loaded_media_generation: 5,
+      loaded_tape_identity_status: "known", loaded_tape_identity_verified: true,
+      loaded_cartridge_id: "tape", loaded_tape_volume_name: "TS-PREP-V1-tape"
+    }
+  };
+  const tape = {
+    id: "tape", internal_label: "LAB005", media_generation: 5, media_format: "LTO-5",
+    health_status: "qualified_scratch", identity_status: "reconciled", on_tape_identity: "TS-PREP-V1-tape"
+  };
+  const pass = {
+    id: "preparation", drive_id: "drive", cartridge_id: "tape", expected_stable_id: "SAS",
+    expected_path: "/dev/nst0", expected_cartridge_label: "LAB005", expected_media_format: "LTO-5",
+    expected_media_generation: 5, engine_name: "TapeScale Native", engine_version: "1",
+    test_kind: "native_tape_test", created_at: current, finished_at: current, state: "passed"
+  };
+  Object.assign(ui.state.data, {
+    system: { tape_preparation_enabled: true }, drives: [drive], qualificationRuns: [pass],
+    media: [{ ...tape, id: "other", internal_label: "AA0001" }, tape]
+  });
+  const match = () => ui.exactQualificationRun("drive", "tape", "LAB005");
+  assert.deepEqual(ui.tapeInitializeMedia("drive"), [tape]);
+  assert.equal(match(), pass);
+  drive.health.loaded_media_generation = 6;
+  assert.equal(match(), null);
+  drive.health.loaded_media_generation = 5;
+  drive.health.loaded_tape_volume_name = "TSN2-archive-V0001";
+  assert.equal(match(), null);
+  drive.health.loaded_tape_volume_name = tape.on_tape_identity;
+  tape.health_status = "write_unverified";
+  assert.equal(match(), null);
+  assert.equal(ui.tapeInitializeDriveBlocker(drive), null, "unverified scratch can be explicitly re-prepared");
+  tape.health_status = "qualified_scratch";
+  tape.has_content = true;
+  assert.equal(match(), null);
+  assert.match(ui.tapeInitializeDriveBlocker(drive), /protected/);
+  drive.health.loaded_cartridge_id = "other";
+  assert.equal(match(), null);
+  pass.state = "running";
+  assert.equal(match(), pass, "retain response-loss recovery for an in-progress preparation");
+});
+
+test("a prepared tape swap never calls for preparation while the backup owns the drive", () => {
+  const ui = nativeConsole();
+  for (const code of ["loaded_tape_generation_mismatch", "loaded_tape_preparation_required", "setup_test_required"]) {
+    const next = ui.backupReadinessRemediation({ blockers: [{ code, action: "load_tape" }] });
+    assert.equal(next.kind, "refresh");
+    assert.match(next.heading, /Load the next prepared/);
+  }
+  assert.deepEqual(ui.backupReadinessRemediation({ blockers: [{
+    code: "loaded_tape_generation_mismatch", action: "prepare_tape", resource_id: "drive", related_resource_id: "tape"
+  }] }), { kind: "prepare", heading: "Prepare a scratch tape", label: "Prepare loaded tape", driveId: "drive", mediaId: "tape" });
+});
+
+test("snapshot suggestion keeps the saved subfolder and compares dates independently of directory mtime", () => {
+  const ui = nativeConsole();
+  const directory = "starship/Video/.zfs/snapshot";
+  const prior = ui.sourceSnapshotScope(directory + "/manual-2026-11-13_00-03/Season 1/raw");
+  const snapshot = (name, extra) => ({ path: directory + "/" + name, name, kind: "directory", ...extra });
+  const latest = snapshot("auto-2026-11-20_07-20", { modified_at: "2023-01-01" });
+  const entries = [
+    snapshot("manual-2026-11-13_00-03", { modified_at: "2026-11-13" }), latest,
+    snapshot("auto-2027-02-29_00-00"), snapshot("auto-2027-01-01_00-00", { symlink: true }),
+    snapshot("auto-2027-01-02_00-00", { navigable: false })
+  ];
+  assert.equal(ui.snapshotSuggestion(directory, entries, false, prior).path, latest.path + "/Season 1/raw");
+  assert.equal(ui.snapshotSuggestion(directory, entries, false).path, latest.path);
+  assert.equal(ui.snapshotSuggestion(directory, entries, true), null, "partial results cannot claim the latest snapshot");
+  assert.equal(ui.snapshotSuggestion(directory, [...entries, snapshot("manual-2026-11-20_07-20")], false), null);
+  assert.equal(ui.snapshotSuggestion(directory, [], false), null);
+  assert.match(ui.sourceBrowserShortcuts("starship/Video", [{ name: ".zfs", kind: "directory" }], false), /View snapshots/);
+});
+
+test("Native v2 restore requests retain the reviewed selection and display the correct cartridge across three volumes", async () => {
+  const requests = [];
+  const run = { id: "job", recovery_point_id: "point", state: "queued", media_labels: ["A", "B", "C"],
+    requested_paths: ["a <b>.txt"], destination_subpath: "native-job/files", updated_at: "2026-11-20T00:00:00Z" };
+  const ui = nativeConsole(async (url, options) => {
+    requests.push({ url, method: options.method, body: JSON.parse(options.body) });
+    return { ok: true, json: async () => ({ restore: run }) };
+  });
+  const point = { id: "point", format_version: "tapescale-native-v2", representation: "file", status: "verified", level: "full" };
+  for (const override of [{ status: "failed" }, { representation: "native_zfs" }, { level: "incremental" }, { format_version: "tapescale-native-v1" }]) {
+    assert.equal(ui.nativeRestoreSupported({ ...point, ...override }), false);
+  }
+  ui.state.data.recoveryPointDetails.point = { recovery_point: point };
+  ui.state.data.recoveryPoints = [point];
+  const before = ui.renderRecoveryPointDossier(point);
+  assert.match(before, /Restore entire backup/);
+  assert.doesNotMatch(before, /restore pending|execution is still pending/);
+  const button = {};
+  const form = { isConnected: false, querySelector: () => button };
+  await ui.submitNativeRestore(form, "point", run.requested_paths);
+  await ui.submitNativeRestore(form, "point", run.requested_paths);
+  assert.deepEqual(requests, [{
+    url: "/api/v1/native-restores", method: "POST",
+    body: { recovery_point_id: "point", paths: run.requested_paths, actor: "Web operator" }
+  }], "one submission despite repeat clicks");
+  assert.match(ui.renderNativeRestoreHistory("point"), /a &lt;b&gt;\.txt/);
+  assert.doesNotMatch(ui.renderNativeRestoreHistory("other"), /native-job/);
+  const waiting = ui.renderNativeRestoreRun({ ...run, state: "waiting_for_media", captured_volumes: 2 });
+  assert.match(waiting, /Load tape 3 of 3 · C/);
+  assert.match(waiting, /cancel-native-restore/);
+  const reading = ui.renderNativeRestoreRun({ ...run, state: "capturing", current_volume_bytes: 1048576 });
+  assert.match(reading, /MiB read from this tape/);
+  const done = ui.renderNativeRestoreRun({ ...run, state: "completed", captured_volumes: 3 });
+  assert.match(done, /Files restored and verified/);
+  assert.match(done, /\/restore\/native-job\/files/);
+  assert.doesNotMatch(done, /cancel-native-restore/);
+  await ui.submitNativeRestore({ isConnected: false, querySelector: () => ({}) }, "point", []);
+  assert.deepEqual(requests[1].body.paths, [], "full restores send an explicit empty path list");
+});
+
 test("the console presents an explicit alpha identity and truthful local access boundary", () => {
   assert.match(index, /<title>TapeScale Alpha Operations<\/title>/);
   assert.match(index, /class="release-badge">Alpha<\/span>/);
   assert.match(index, /class="version-channel">Alpha<\/span>/);
   assert.match(index, /id="app-version">—<\/span>/);
-  assert.match(index, /app\.css\?v=tapescale-alpha-18/);
-  assert.match(index, /app\.js\?v=tapescale-alpha-18/);
+  assert.match(index, /app\.css\?v=tapescale-alpha-19/);
+  assert.match(index, /app\.js\?v=tapescale-alpha-19/);
   assert.match(css, /\.release-badge/);
   assert.match(app, /document\.title = routeTitle \+ " · TapeScale Alpha"/);
   assert.match(index, /<strong>Local console<\/strong><small>No application sign-in<\/small>/);
@@ -965,6 +1097,15 @@ test("the operation hero renders phase-specific progress, rates, and tape action
   assert.match(staged, /Rolling spool/);
   assert.match(staged, /250 B \/ 1,000 B/);
   assert.match(staged, /25% of high-water mark · hard limit 1,200 B/);
+  const batch = render({
+    ...stagedRun,
+    _progress: progress({ liveIo: {
+      phase: "backup_write", activity: "buffering", spool_bytes: 250,
+      spool_target_bytes: 500, spool_high_water_bytes: 1000, spool_capacity_bytes: 1200
+    } })
+  });
+  assert.match(batch, /250 B \/ 500 B/);
+  assert.match(batch, /50% of batch target · hard limit 1,000 B/);
   assert.match(staged, /Disk-pack production · tape safely parked/);
   assert.doesNotMatch(staged, /Tape read/);
 
@@ -1345,7 +1486,7 @@ test("shared preparation and engine telemetry remain honest about stale or missi
 
 test("one media action synthesizes the legacy authorization only after fresh readiness", () => {
   const open = section("  async function openAssignBackupMedia(", "  function updateBackupMediaForDrive(");
-  const submit = section("  async function submitBackupMedia(", "  function prepareBackupTape(");
+  const submit = section("  async function submitBackupMedia(", "  async function prepareBackupTape(");
 
   assert.doesNotMatch(open, /backup_authority_confirmed/);
   assert.doesNotMatch(open, /name="confirmation"/);
@@ -1948,7 +2089,7 @@ test("readback media handoffs load exact ordered tapes without destructive copy"
   const helpers = section("  function backupMediaRequestPhase(", "  function backupCompressionMode(");
   const phase = section("  function backupPhaseIndex(", "  function renderBackupPhaseTrack(");
   const open = section("  async function openAssignBackupMedia(", "  function updateBackupMediaForDrive(");
-  const submit = section("  async function submitBackupMedia(", "  function prepareBackupTape(");
+  const submit = section("  async function submitBackupMedia(", "  async function prepareBackupTape(");
   const detail = section("  function renderBackupRunDetail(", "  function renderJobs(");
   const action = section("  function backupOperatorAction(", "  function backupCurrentOperation(");
 
